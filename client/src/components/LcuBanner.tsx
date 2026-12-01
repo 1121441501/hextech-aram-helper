@@ -26,6 +26,7 @@ interface LcuBannerProps {
 
 const SOURCE_LABELS: Record<string, string> = {
   lockfile: '国服/WeGame lockfile · 免管理员',
+  uxlog: '国服/WeGame 日志 · 免管理员',
   process: '进程参数连接',
   liveclient: '局内实时接口 (2999)',
   demo: '演示模式',

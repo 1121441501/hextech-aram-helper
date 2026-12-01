@@ -154,6 +154,17 @@ function buildCandidateLockfiles(customPath) {
   return [...new Set(candidates)];
 }
 
+function isPidAlive(pid) {
+  if (!pid || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM means process EXISTS (often elevated WeGame process!), ESRCH means dead!
+    return !(err && err.code === 'ESRCH');
+  }
+}
+
 async function parseLockfile(filePath) {
   try {
     const raw = (await fs.readFile(filePath, 'utf8')).trim();
@@ -166,21 +177,56 @@ async function parseLockfile(filePath) {
     if (!port || !password) return null;
 
     // Verify the PID is still alive (or port responds) so stale lockfiles are ignored
-    if (pid > 0) {
-      try {
-        process.kill(pid, 0);
-      } catch (err) {
-        // EPERM means process EXISTS (often elevated WeGame process!), ESRCH means dead!
-        if (err && err.code === 'ESRCH') {
-          return null;
-        }
-      }
+    if (!isPidAlive(pid)) {
+      return null;
     }
 
     return {
       port,
       password,
       source: 'lockfile',
+      lockfilePath: filePath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function parseUxLogFile(filePath) {
+  try {
+    const base = path.basename(filePath);
+    const pidMatch = base.match(/_(\d+)_(\d+)_LeagueClientUx\.log$/i);
+    if (pidMatch) {
+      const appPid = Number(pidMatch[1]);
+      const uxPid = Number(pidMatch[2]);
+      if (!isPidAlive(appPid) || !isPidAlive(uxPid)) {
+        return null;
+      }
+    }
+
+    const fh = await fs.open(filePath, 'r');
+    let head = '';
+    try {
+      const buf = Buffer.alloc(16384);
+      const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+      head = buf.toString('utf8', 0, bytesRead);
+    } finally {
+      await fh.close();
+    }
+
+    const portMatch = head.match(/--app-port=(\d+)/);
+    const tokenMatch = head.match(/--remoting-auth-token=([\w-]+)/);
+    if (!portMatch || !tokenMatch) return null;
+
+    const appPidMatch = head.match(/--app-pid=(\d+)/);
+    if (appPidMatch && !isPidAlive(Number(appPidMatch[1]))) {
+      return null;
+    }
+
+    return {
+      port: Number(portMatch[1]),
+      password: tokenMatch[1],
+      source: 'uxlog',
       lockfilePath: filePath,
     };
   } catch {
@@ -380,17 +426,51 @@ class LcuService {
     }
   }
 
-  async _discoverFromLockfile() {
+  async _getCandidateLockfiles() {
     const regPaths = await this._discoverRegistryPaths();
     const candidates = [
       ...buildCandidateLockfiles(this.config.lolPath),
       ...regPaths.flatMap((p) => buildCandidateLockfiles(p)),
     ];
-    const unique = [...new Set(candidates)];
-    for (const filePath of unique) {
+    return [...new Set(candidates)];
+  }
+
+  async _discoverFromLockfile(candidates) {
+    for (const filePath of candidates) {
       const creds = await parseLockfile(filePath);
       if (creds) {
         return creds;
+      }
+    }
+    return null;
+  }
+
+  async _discoverFromUxLog(candidates) {
+    const dirs = [];
+    for (const filePath of candidates) {
+      const dir = path.dirname(filePath);
+      dirs.push(dir);
+      dirs.push(path.join(dir, '..', 'Game', 'Logs', 'LeagueClient Logs'));
+    }
+    const uniqueDirs = [...new Set(dirs)];
+
+    for (const dir of uniqueDirs) {
+      let entries;
+      try {
+        entries = await fs.readdir(dir);
+      } catch {
+        continue;
+      }
+      const uxLogs = entries
+        .filter((name) => /_LeagueClientUx\.log$/i.test(name))
+        .sort((a, b) => b.localeCompare(a))
+        .slice(0, 5);
+
+      for (const name of uxLogs) {
+        const creds = await parseUxLogFile(path.join(dir, name));
+        if (creds) {
+          return creds;
+        }
       }
     }
     return null;
@@ -429,11 +509,17 @@ class LcuService {
   }
 
   async _discoverCredentials() {
+    const candidates = await this._getCandidateLockfiles();
+
     // Strategy 1: Admin-free lockfile discovery (works even when WeGame launches LOL as Admin!)
-    const lockCreds = await this._discoverFromLockfile();
+    const lockCreds = await this._discoverFromLockfile(candidates);
     if (lockCreds) return lockCreds;
 
-    // Strategy 2: Fallback to process command line
+    // Strategy 2: Admin-free LeagueClientUx.log discovery (for CN WeGame clients where lockfile is 0 bytes!)
+    const uxLogCreds = await this._discoverFromUxLog(candidates);
+    if (uxLogCreds) return uxLogCreds;
+
+    // Strategy 3: Fallback to process command line
     return this._discoverFromProcess();
   }
 
