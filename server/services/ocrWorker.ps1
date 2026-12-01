@@ -1,0 +1,170 @@
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+
+# Enable Per-Monitor / System DPI awareness so screen capture coordinates match physical pixels
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public class DpiHelper {
+    [DllImport("shcore.dll")]
+    public static extern int SetProcessDpiAwareness(int value);
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+    public static void Enable() {
+        try { SetProcessDpiAwareness(2); }
+        catch {
+            try { SetProcessDPIAware(); } catch {}
+        }
+    }
+}
+"@
+[DpiHelper]::Enable()
+
+[Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+[Windows.Storage.Streams.DataWriter, Windows.Foundation, ContentType = WindowsRuntime] | Out-Null
+
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and
+  $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+
+function Await-WinRT($WinRtTask, $ResultType) {
+  $netTask = $asTaskGeneric.MakeGenericMethod($ResultType).Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  return $netTask.Result
+}
+
+$lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages |
+  Where-Object { $_.LanguageTag -like 'zh-*' } |
+  Select-Object -First 1
+
+if (-not $lang) {
+  $lang = [Windows.Media.Ocr.OcrEngine]::AvailableRecognizerLanguages | Select-Object -First 1
+}
+
+if (-not $lang) {
+  $errObj = @{ ok = $false; error = 'No Windows OCR language pack available' }
+  [Console]::Out.WriteLine(($errObj | ConvertTo-Json -Compress))
+  exit 1
+}
+
+$ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+
+function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$offsetY, [int]$screenW, [int]$screenH) {
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $ms = New-Object System.IO.MemoryStream
+  try {
+    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $bytes = $ms.ToArray()
+  } finally {
+    $ms.Dispose()
+  }
+
+  $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+  $writer = New-Object Windows.Storage.Streams.DataWriter($ras.GetOutputStreamAt(0))
+  $writer.WriteBytes($bytes)
+  $writer.StoreAsync().GetResults() | Out-Null
+  $writer.DetachStream() | Out-Null
+  $ras.Seek(0)
+
+  $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+  $softBmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+  $result = Await-WinRT ($ocrEngine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+  $sw.Stop()
+
+  $wordsList = New-Object System.Collections.ArrayList
+  foreach ($line in $result.Lines) {
+    $wArr = @($line.Words)
+    foreach ($w in $wArr) {
+      $r = $w.BoundingRect
+      [void]$wordsList.Add(@{
+        t = $w.Text
+        x = [int]([math]::Round($r.X) + $offsetX)
+        y = [int]([math]::Round($r.Y) + $offsetY)
+        w = [int][math]::Round($r.Width)
+        h = [int][math]::Round($r.Height)
+      })
+    }
+  }
+
+  $softBmp.Dispose()
+  $ras.Dispose()
+
+  return @{
+    ok = $true
+    lang = $lang.LanguageTag
+    screenW = $screenW
+    screenH = $screenH
+    offsetX = $offsetX
+    offsetY = $offsetY
+    elapsedMs = [int]$sw.ElapsedMilliseconds
+    words = $wordsList
+  }
+}
+
+# Signal ready
+[Console]::Out.WriteLine((@{ ready = $true; lang = $lang.LanguageTag } | ConvertTo-Json -Compress))
+[Console]::Out.Flush()
+
+while ($true) {
+  $lineIn = [Console]::In.ReadLine()
+  if ($null -eq $lineIn) { break }
+  $trimmed = $lineIn.Trim()
+  if (-not $trimmed) { continue }
+
+  try {
+    $req = $trimmed | ConvertFrom-Json
+    if ($req.cmd -eq 'quit') { break }
+
+    if ($req.cmd -eq 'scan') {
+      $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+      $screenW = $bounds.Width
+      $screenH = $bounds.Height
+
+      # Crop central region where LoL Hextech Augment cards appear (faster & avoids chat/minimap noise)
+      $cropX = [int]([math]::Floor($screenW * 0.04))
+      $cropY = [int]([math]::Floor($screenH * 0.12))
+      $cropW = [int]([math]::Floor($screenW * 0.92))
+      $cropH = [int]([math]::Floor($screenH * 0.72))
+
+      $bmp = New-Object System.Drawing.Bitmap($cropW, $cropH)
+      try {
+        $g = [System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($bounds.X + $cropX, $bounds.Y + $cropY, 0, 0, (New-Object System.Drawing.Size($cropW, $cropH)))
+        $g.Dispose()
+        $out = Invoke-OcrOnBitmap $bmp ($bounds.X + $cropX) ($bounds.Y + $cropY) $screenW $screenH
+      } finally {
+        $bmp.Dispose()
+      }
+
+      [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 5 -Compress))
+      [Console]::Out.Flush()
+    }
+    elseif ($req.cmd -eq 'scan_file' -and $req.path) {
+      $bmp = [System.Drawing.Bitmap]::FromFile($req.path)
+      try {
+        $out = Invoke-OcrOnBitmap $bmp 0 0 $bmp.Width $bmp.Height
+      } finally {
+        $bmp.Dispose()
+      }
+      [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 5 -Compress))
+      [Console]::Out.Flush()
+    }
+    else {
+      [Console]::Out.WriteLine((@{ ok = $false; error = 'Unknown command' } | ConvertTo-Json -Compress))
+      [Console]::Out.Flush()
+    }
+  } catch {
+    $errOut = @{ ok = $false; error = $_.Exception.Message }
+    [Console]::Out.WriteLine(($errOut | ConvertTo-Json -Compress))
+    [Console]::Out.Flush()
+  }
+}

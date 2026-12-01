@@ -1,0 +1,697 @@
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { dataService } from './dataService.js';
+import { lcuService } from './lcuService.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const OCR_WORKER_SCRIPT = path.join(__dirname, 'ocrWorker.ps1');
+const OVERLAY_SCRIPT = path.join(__dirname, '..', '..', 'overlay', 'overlay.py');
+
+function normalizeText(str) {
+  if (!str) return '';
+  return str
+    .toLowerCase()
+    .replace(/[\s,，。、：:；;！!？?"'“”‘’·\-—_~～()（）【】[\]<>《》]/g, '');
+}
+
+function levenshtein(a, b) {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const dp = new Array(n + 1);
+  for (let j = 0; j <= n; j++) dp[j] = j;
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0];
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j];
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n];
+}
+
+/**
+ * Group individual OCR words (with pixel bounding boxes) into distinct horizontal card-title spans.
+ * Keeps character-level bounding boxes so even if two card titles appear close, we get exact box coordinates.
+ */
+function buildTextSpans(words = []) {
+  if (!Array.isArray(words) || words.length === 0) return [];
+
+  // Sort roughly top-to-bottom, left-to-right
+  const valid = words
+    .filter((w) => w && typeof w.t === 'string' && w.t.trim().length > 0 && w.w > 0 && w.h > 0)
+    .sort((a, b) => a.y - b.y || a.x - b.x);
+
+  // Cluster into horizontal rows first
+  const rows = [];
+  for (const w of valid) {
+    const cy = w.y + w.h / 2;
+    let placed = false;
+    for (const row of rows) {
+      const rowCy = row.sumCy / row.words.length;
+      const rowAvgH = row.sumH / row.words.length;
+      if (Math.abs(cy - rowCy) <= Math.max(20, rowAvgH * 0.85)) {
+        row.words.push(w);
+        row.sumCy += cy;
+        row.sumH += w.h;
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      rows.push({ words: [w], sumCy: cy, sumH: w.h });
+    }
+  }
+
+  // Within each row, sort left-to-right and split into spans whenever horizontal gap is large
+  const spans = [];
+  for (const row of rows) {
+    row.words.sort((a, b) => a.x - b.x);
+    const avgH = row.sumH / row.words.length;
+    const gapThreshold = Math.max(48, avgH * 1.9);
+
+    let current = [row.words[0]];
+    for (let i = 1; i < row.words.length; i++) {
+      const prev = current[current.length - 1];
+      const curr = row.words[i];
+      const gap = curr.x - (prev.x + prev.w);
+      if (gap > gapThreshold) {
+        spans.push(finalizeSpan(current));
+        current = [curr];
+      } else {
+        current.push(curr);
+      }
+    }
+    if (current.length > 0) {
+      spans.push(finalizeSpan(current));
+    }
+  }
+  return spans;
+}
+
+function finalizeSpan(wordList) {
+  const minX = Math.min(...wordList.map((w) => w.x));
+  const minY = Math.min(...wordList.map((w) => w.y));
+  const maxX = Math.max(...wordList.map((w) => w.x + w.w));
+  const maxY = Math.max(...wordList.map((w) => w.y + w.h));
+  const rawText = wordList.map((w) => w.t).join('');
+
+  // Build normalized char -> source word bounding box mapping for exact substring localization
+  const normChars = [];
+  const normBoxes = [];
+  for (const w of wordList) {
+    const cleaned = normalizeText(w.t);
+    if (!cleaned) continue;
+    for (let i = 0; i < cleaned.length; i++) {
+      normChars.push(cleaned[i]);
+      normBoxes.push(w);
+    }
+  }
+
+  return {
+    rawText,
+    normText: normChars.join(''),
+    normBoxes,
+    box: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
+  };
+}
+
+function sliceSpanBox(span, startIdx, length) {
+  const endIdx = Math.min(span.normBoxes.length - 1, startIdx + length - 1);
+  if (startIdx < 0 || endIdx < startIdx || !span.normBoxes[startIdx]) {
+    return span.box;
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = startIdx; i <= endIdx; i++) {
+    const b = span.normBoxes[i];
+    if (!b) continue;
+    if (b.x < minX) minX = b.x;
+    if (b.y < minY) minY = b.y;
+    if (b.x + b.w > maxX) maxX = b.x + b.w;
+    if (b.y + b.h > maxY) maxY = b.y + b.h;
+  }
+  return { x: minX, y: minY, w: Math.max(20, maxX - minX), h: Math.max(16, maxY - minY) };
+}
+
+/**
+ * Match OCR spans against all 238 official Chinese augment names.
+ */
+function matchAugmentsInSpans(spans, augments) {
+  const candidates = augments
+    .map((aug) => ({
+      aug,
+      normZh: normalizeText(aug.name),
+      normEn: normalizeText(aug.nameEn),
+    }))
+    .filter((c) => c.normZh.length >= 2);
+
+  // Best match per augment id
+  const bestByAugId = new Map();
+
+  for (const span of spans) {
+    const text = span.normText;
+    if (!text || text.length < 2 || text.length > 40) continue;
+
+    // 1. Substring exact matches (handles cases where two augment titles landed in one span!)
+    let foundSubstring = false;
+    for (const cand of candidates) {
+      const target = cand.normZh;
+      const idx = text.indexOf(target);
+      if (idx !== -1) {
+        // Avoid accidental 2-char hits inside long unrelated sentences
+        if (target.length === 2 && text.length > 5) continue;
+        const score = text.length === target.length ? 1.0 : 0.96;
+        const box = sliceSpanBox(span, idx, target.length);
+        const existing = bestByAugId.get(cand.aug.id);
+        if (!existing || score > existing.confidence) {
+          bestByAugId.set(cand.aug.id, {
+            augmentId: cand.aug.id,
+            matchedText: span.rawText,
+            confidence: score,
+            box,
+          });
+        }
+        foundSubstring = true;
+      }
+    }
+    if (foundSubstring) continue;
+
+    // 2. Fuzzy Levenshtein match for single-title spans (tolerates 1-2 OCR char slips!)
+    if (text.length <= 14) {
+      let topMatch = null;
+      for (const cand of candidates) {
+        const target = cand.normZh;
+        const maxLen = Math.max(text.length, target.length);
+        if (Math.abs(text.length - target.length) > Math.ceil(maxLen * 0.35)) continue;
+        const dist = levenshtein(text, target);
+        const sim = 1 - dist / maxLen;
+        // Stricter threshold for very short names
+        const minThreshold = target.length <= 3 ? 0.74 : 0.68;
+        if (sim >= minThreshold && (!topMatch || sim > topMatch.confidence)) {
+          topMatch = {
+            augmentId: cand.aug.id,
+            matchedText: span.rawText,
+            confidence: Number(sim.toFixed(3)),
+            box: span.box,
+          };
+        }
+      }
+      if (topMatch) {
+        const existing = bestByAugId.get(topMatch.augmentId);
+        if (!existing || topMatch.confidence > existing.confidence) {
+          bestByAugId.set(topMatch.augmentId, topMatch);
+        }
+      }
+    }
+  }
+
+  const allMatches = Array.from(bestByAugId.values());
+  if (allMatches.length <= 3) {
+    return allMatches.sort((a, b) => a.box.x - b.box.x);
+  }
+
+  // If >3 matches, prefer a horizontal row cluster of up to 3 cards (standard ARAM: Mayhem 3-pick-1 layout)
+  let bestCluster = [];
+  for (const anchor of allMatches) {
+    const cluster = allMatches
+      .filter((m) => Math.abs(m.box.y - anchor.box.y) <= 130)
+      .sort((a, b) => b.confidence - a.confidence)
+      .slice(0, 3);
+    if (
+      cluster.length > bestCluster.length ||
+      (cluster.length === bestCluster.length &&
+        cluster.reduce((s, m) => s + m.confidence, 0) >
+          bestCluster.reduce((s, m) => s + m.confidence, 0))
+    ) {
+      bestCluster = cluster;
+    }
+  }
+
+  return bestCluster.sort((a, b) => a.box.x - b.box.x);
+}
+
+class OcrService {
+  constructor() {
+    this.worker = null;
+    this.workerReady = false;
+    this.workerReadyPromise = null;
+    this.pendingResolve = null;
+    this.pendingReject = null;
+
+    this.overlayProc = null;
+    this.overlayRunning = false;
+
+    this.autoRunning = false;
+    this.autoIntervalMs = 1100;
+    this.pollTimer = null;
+    this.isScanning = false;
+    this.emptyStreak = 0;
+
+    this.manualChampionId = null;
+    this.round = null;
+    this.previewTimer = null;
+
+    this.state = {
+      autoRunning: false,
+      overlayRunning: false,
+      workerReady: false,
+      ocrLang: '',
+      lastScanAt: null,
+      lastScanMs: 0,
+      lastError: '',
+      activeChampionId: null,
+      round: null,
+      detectedCards: [],
+      isPreview: false,
+      screenW: 1920,
+      screenH: 1080,
+    };
+  }
+
+  setContext({ championId, round }) {
+    if (championId !== undefined) {
+      this.manualChampionId = championId ? Number(championId) : null;
+    }
+    if (round !== undefined) {
+      this.round = round ? Number(round) : null;
+    }
+    this.state.round = this.round;
+    this.state.activeChampionId = this._resolveChampionId();
+  }
+
+  _resolveChampionId() {
+    const lcu = lcuService.getStatus();
+    if (lcu?.myChampionId) return lcu.myChampionId;
+    if (this.manualChampionId) return this.manualChampionId;
+    return 103; // fallback Ahri
+  }
+
+  getStatus() {
+    return {
+      ...this.state,
+      autoRunning: this.autoRunning,
+      overlayRunning: this.overlayRunning,
+      workerReady: this.workerReady,
+      activeChampionId: this._resolveChampionId(),
+    };
+  }
+
+  async _ensureWorker() {
+    if (this.worker && this.workerReady) return;
+    if (this.workerReadyPromise) return this.workerReadyPromise;
+
+    this.workerReadyPromise = new Promise((resolve, reject) => {
+      const proc = spawn(
+        'powershell.exe',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', OCR_WORKER_SCRIPT],
+        {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          windowsHide: true,
+        }
+      );
+
+      this.worker = proc;
+      const rl = readline.createInterface({ input: proc.stdout });
+
+      const timeout = setTimeout(() => {
+        if (!this.workerReady) {
+          reject(new Error('Windows OCR 引擎初始化超时'));
+        }
+      }, 15000);
+
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        let msg;
+        try {
+          msg = JSON.parse(trimmed);
+        } catch {
+          return;
+        }
+
+        if (msg.ready) {
+          clearTimeout(timeout);
+          this.workerReady = true;
+          this.state.workerReady = true;
+          this.state.ocrLang = msg.lang || 'zh-Hans-CN';
+          console.log(`[OcrService] Windows OCR worker ready (${this.state.ocrLang})`);
+          resolve();
+          return;
+        }
+
+        if (this.pendingResolve) {
+          const res = this.pendingResolve;
+          this.pendingResolve = null;
+          this.pendingReject = null;
+          res(msg);
+        }
+      });
+
+      proc.stderr.on('data', (chunk) => {
+        const errStr = chunk.toString().trim();
+        if (errStr) console.warn('[OcrWorker stderr]', errStr);
+      });
+
+      proc.on('exit', (code) => {
+        clearTimeout(timeout);
+        this.worker = null;
+        this.workerReady = false;
+        this.state.workerReady = false;
+        this.workerReadyPromise = null;
+        if (this.pendingReject) {
+          const rej = this.pendingReject;
+          this.pendingResolve = null;
+          this.pendingReject = null;
+          rej(new Error(`OCR worker exited (${code})`));
+        }
+      });
+    }).finally(() => {
+      this.workerReadyPromise = null;
+    });
+
+    return this.workerReadyPromise;
+  }
+
+  async _sendWorkerCommand(payload) {
+    await this._ensureWorker();
+    return new Promise((resolve, reject) => {
+      if (!this.worker || !this.worker.stdin.writable) {
+        return reject(new Error('OCR worker stdin not writable'));
+      }
+      this.pendingResolve = resolve;
+      this.pendingReject = reject;
+      this.worker.stdin.write(`${JSON.stringify(payload)}\n`);
+    });
+  }
+
+  ensureOverlayRunning() {
+    if (this.overlayProc && this.overlayRunning) return true;
+    try {
+      const proc = spawn('python', ['-u', OVERLAY_SCRIPT], {
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+
+      this.overlayProc = proc;
+      this.overlayRunning = true;
+      this.state.overlayRunning = true;
+
+      const rl = readline.createInterface({ input: proc.stdout });
+      rl.on('line', (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        try {
+          const evt = JSON.parse(trimmed);
+          if (evt.event === 'hotkey') {
+            if (evt.key === 'F8') {
+              console.log('[OcrService] Hotkey F8 -> manual scan');
+              this.scanOnce({ minCards: 1 }).catch(() => {});
+            } else if (evt.key === 'F9') {
+              console.log('[OcrService] Hotkey F9 -> toggle auto scan');
+              if (this.autoRunning) this.stopAutoScan(false);
+              else this.startAutoScan();
+            } else if (evt.key === 'F10') {
+              console.log('[OcrService] Hotkey F10 -> hide overlay');
+              this.clearOverlay();
+            }
+          }
+        } catch {
+          // ignore non-JSON log
+        }
+      });
+
+      proc.stderr.on('data', (chunk) => {
+        const msg = chunk.toString().trim();
+        if (msg) console.warn('[Overlay stderr]', msg);
+      });
+
+      proc.on('exit', () => {
+        this.overlayProc = null;
+        this.overlayRunning = false;
+        this.state.overlayRunning = false;
+      });
+      return true;
+    } catch (err) {
+      console.error('[OcrService] Failed to launch overlay:', err.message);
+      this.state.lastError = `启动悬浮窗失败: ${err.message}`;
+      return false;
+    }
+  }
+
+  _sendToOverlay(payload) {
+    if (!this.overlayProc || !this.overlayProc.stdin.writable) return;
+    try {
+      this.overlayProc.stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // ignore broken pipe
+    }
+  }
+
+  clearOverlay() {
+    if (this.previewTimer) {
+      clearTimeout(this.previewTimer);
+      this.previewTimer = null;
+    }
+    this.state.isPreview = false;
+    this.state.detectedCards = [];
+    this._sendToOverlay({ cmd: 'hide' });
+    return this.getStatus();
+  }
+
+  async _processOcrResult(ocrRes, { minCards = 2, championIdOverride = null } = {}) {
+    if (!ocrRes || !ocrRes.ok) {
+      this.state.lastError = ocrRes?.error || 'OCR 扫描失败';
+      return { detectedCards: [], elapsedMs: 0, error: this.state.lastError };
+    }
+
+    const overview = await dataService.getOverview();
+    const spans = buildTextSpans(ocrRes.words || []);
+    const matched = matchAugmentsInSpans(spans, overview.augments);
+
+    this.state.lastScanAt = new Date().toISOString();
+    this.state.lastScanMs = ocrRes.elapsedMs || 0;
+    this.state.lastError = '';
+    this.state.screenW = ocrRes.screenW || 1920;
+    this.state.screenH = ocrRes.screenH || 1080;
+
+    if (matched.length < minCards) {
+      this.emptyStreak++;
+      if (!this.state.isPreview && this.emptyStreak >= 2) {
+        this.state.detectedCards = [];
+        this._sendToOverlay({ cmd: 'hide' });
+      }
+      return {
+        detectedCards: [],
+        matchedCount: matched.length,
+        elapsedMs: ocrRes.elapsedMs || 0,
+      };
+    }
+
+    this.emptyStreak = 0;
+    this.state.isPreview = false;
+    const champId = championIdOverride || this._resolveChampionId();
+    const comparison = await dataService.compareAugments({
+      championId: champId,
+      augmentIds: matched.map((m) => m.augmentId),
+      round: this.round,
+    });
+
+    const cmpById = new Map((comparison.items || []).map((it) => [it.id, it]));
+    const cards = matched
+      .map((m) => {
+        const cmp = cmpById.get(m.augmentId);
+        if (!cmp) return null;
+        return {
+          id: cmp.id,
+          name: cmp.name,
+          rarity: cmp.rarity,
+          rarityLabel: cmp.rarityLabel,
+          winRate: cmp.effectiveWinRate,
+          lift: cmp.effectiveLift,
+          pickRate: cmp.pickRate,
+          games: cmp.games,
+          isBest: cmp.isBest,
+          compareRank: cmp.compareRank,
+          diffFromBest: cmp.diffFromBest,
+          verdict: cmp.verdict,
+          confidence: m.confidence,
+          box: m.box,
+        };
+      })
+      .filter(Boolean);
+
+    this.state.activeChampionId = champId;
+    this.state.detectedCards = cards;
+
+    if (this.overlayRunning && cards.length > 0) {
+      this._sendToOverlay({
+        cmd: 'show',
+        championName: comparison.champion?.name || '',
+        championWinRate: comparison.champion?.winRate || 0,
+        isPreview: false,
+        cards,
+      });
+    }
+
+    return {
+      champion: comparison.champion,
+      detectedCards: cards,
+      elapsedMs: ocrRes.elapsedMs || 0,
+    };
+  }
+
+  async scanOnce({ minCards = 1, championId = null } = {}) {
+    if (this.isScanning) return { busy: true, detectedCards: this.state.detectedCards };
+    this.isScanning = true;
+    try {
+      this.ensureOverlayRunning();
+      const ocrRes = await this._sendWorkerCommand({ cmd: 'scan' });
+      return await this._processOcrResult(ocrRes, { minCards, championIdOverride: championId });
+    } finally {
+      this.isScanning = false;
+    }
+  }
+
+  async scanImageFile(filePath, { minCards = 1, championId = null } = {}) {
+    const ocrRes = await this._sendWorkerCommand({ cmd: 'scan_file', path: filePath });
+    return await this._processOcrResult(ocrRes, { minCards, championIdOverride: championId });
+  }
+
+  async startAutoScan({ championId, round, intervalMs } = {}) {
+    if (championId !== undefined || round !== undefined) {
+      this.setContext({ championId, round });
+    }
+    if (intervalMs && Number(intervalMs) >= 500) {
+      this.autoIntervalMs = Number(intervalMs);
+    }
+
+    this.ensureOverlayRunning();
+    await this._ensureWorker();
+
+    this.autoRunning = true;
+    this.state.autoRunning = true;
+    this._sendToOverlay({ cmd: 'status', autoRunning: true });
+
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.pollTimer = setInterval(async () => {
+      if (!this.autoRunning || this.isScanning || this.state.isPreview) return;
+      this.isScanning = true;
+      try {
+        const ocrRes = await this._sendWorkerCommand({ cmd: 'scan' });
+        await this._processOcrResult(ocrRes, { minCards: 2 });
+      } catch (err) {
+        this.state.lastError = err.message;
+      } finally {
+        this.isScanning = false;
+      }
+    }, this.autoIntervalMs);
+
+    return this.getStatus();
+  }
+
+  stopAutoScan(closeOverlay = true) {
+    this.autoRunning = false;
+    this.state.autoRunning = false;
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (closeOverlay && this.overlayProc) {
+      this._sendToOverlay({ cmd: 'quit' });
+      try {
+        this.overlayProc.kill();
+      } catch {
+        // ignore
+      }
+      this.overlayProc = null;
+      this.overlayRunning = false;
+      this.state.overlayRunning = false;
+      this.state.detectedCards = [];
+    } else {
+      this._sendToOverlay({ cmd: 'status', autoRunning: false });
+      this._sendToOverlay({ cmd: 'hide' });
+    }
+    return this.getStatus();
+  }
+
+  async showPreviewOverlay({ championId, durationMs = 10000 } = {}) {
+    this.ensureOverlayRunning();
+    const champId = championId || this._resolveChampionId();
+    const detail = await dataService.getChampionDetail(champId);
+
+    const pris = detail.byRarity.kPrismatic || [];
+    const traps = detail.trapAugments || [];
+    const pick1 = pris[0] || detail.allAugments[0];
+    const pick2 = pris[Math.min(4, Math.max(1, pris.length - 1))] || detail.allAugments[1];
+    const pick3 = traps[0] || detail.allAugments[detail.allAugments.length - 1];
+    const augIds = [pick2?.id, pick1?.id, pick3?.id].filter(Boolean);
+
+    const comparison = await dataService.compareAugments({
+      championId: champId,
+      augmentIds: augIds,
+      round: this.round,
+    });
+
+    const anchors = [
+      { xr: 0.24, yr: 0.34, wr: 0.16, hr: 0.04 },
+      { xr: 0.42, yr: 0.34, wr: 0.16, hr: 0.04 },
+      { xr: 0.60, yr: 0.34, wr: 0.16, hr: 0.04 },
+    ];
+
+    const cards = (comparison.items || []).map((cmp, idx) => ({
+      id: cmp.id,
+      name: cmp.name,
+      rarity: cmp.rarity,
+      rarityLabel: cmp.rarityLabel,
+      winRate: cmp.effectiveWinRate,
+      lift: cmp.effectiveLift,
+      pickRate: cmp.pickRate,
+      games: cmp.games,
+      isBest: cmp.isBest,
+      compareRank: cmp.compareRank,
+      diffFromBest: cmp.diffFromBest,
+      verdict: cmp.verdict,
+      confidence: 1.0,
+      relativeAnchor: anchors[idx] || anchors[0],
+    }));
+
+    this.state.isPreview = true;
+    this.state.activeChampionId = champId;
+    this.state.detectedCards = cards;
+
+    setTimeout(() => {
+      this._sendToOverlay({
+        cmd: 'show',
+        championName: comparison.champion?.name || '',
+        championWinRate: comparison.champion?.winRate || 0,
+        isPreview: true,
+        cards,
+      });
+    }, 350);
+
+    if (this.previewTimer) clearTimeout(this.previewTimer);
+    this.previewTimer = setTimeout(() => {
+      if (this.state.isPreview) {
+        this.clearOverlay();
+      }
+    }, durationMs);
+
+    return {
+      ok: true,
+      champion: comparison.champion,
+      cards,
+      durationMs,
+    };
+  }
+}
+
+export const ocrService = new OcrService();

@@ -1,0 +1,611 @@
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import https from 'node:https';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CONFIG_FILE = path.join(__dirname, '..', 'config.json');
+
+const localHttpsAgent = new https.Agent({
+  rejectUnauthorized: false,
+});
+
+function lcuRequest({ port, password, endpoint }) {
+  return new Promise((resolve, reject) => {
+    const auth = Buffer.from(`riot:${password}`).toString('base64');
+    const req = https.request(
+      {
+        hostname: '127.0.0.1',
+        port: Number(port),
+        path: endpoint,
+        method: 'GET',
+        agent: localHttpsAgent,
+        headers: {
+          Authorization: `Basic ${auth}`,
+          Accept: 'application/json',
+        },
+        timeout: 2000,
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(JSON.parse(body));
+            } catch {
+              resolve(body);
+            }
+          } else {
+            reject(new Error(`LCU HTTP ${res.statusCode}`));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('LCU request timeout'));
+    });
+    req.end();
+  });
+}
+
+function liveClientRequest(endpoint) {
+  return new Promise((resolve, reject) => {
+    const req = https.request(
+      {
+        hostname: '127.0.0.1',
+        port: 2999,
+        path: endpoint,
+        method: 'GET',
+        agent: localHttpsAgent,
+        headers: { Accept: 'application/json' },
+        timeout: 1500,
+      },
+      (res) => {
+        let body = '';
+        res.on('data', (chunk) => {
+          body += chunk;
+        });
+        res.on('end', () => {
+          if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+            try {
+              resolve(JSON.parse(body));
+            } catch {
+              resolve(body);
+            }
+          } else {
+            reject(new Error(`LiveClient HTTP ${res.statusCode}`));
+          }
+        });
+      }
+    );
+    req.on('error', reject);
+    req.on('timeout', () => {
+      req.destroy(new Error('LiveClient timeout'));
+    });
+    req.end();
+  });
+}
+
+const PHASE_LABELS = {
+  None: '大厅空闲',
+  Lobby: '房间组队中',
+  Matchmaking: '正在匹配队列',
+  ReadyCheck: '等待接受对局',
+  ChampSelect: '英雄选择（骰子池）',
+  GameStart: '正在启动游戏',
+  InProgress: '对局进行中',
+  WaitingForStats: '结算数据加载中',
+  PreEndOfGame: '对局结束',
+  EndOfGame: '结算界面',
+  Reconnect: '等待重连',
+};
+
+function buildCandidateLockfiles(customPath) {
+  const candidates = [];
+
+  const pushDirVariants = (dir) => {
+    if (!dir) return;
+    const clean = dir.trim().replace(/^["']|["']$/g, '').replace(/[\\/]+$/, '');
+    if (!clean) return;
+    if (clean.toLowerCase().endsWith('lockfile')) {
+      candidates.push(clean);
+      return;
+    }
+    candidates.push(path.join(clean, 'lockfile'));
+    candidates.push(path.join(clean, 'LeagueClient', 'lockfile'));
+    candidates.push(path.join(clean, '英雄联盟', 'LeagueClient', 'lockfile'));
+  };
+
+  if (customPath) {
+    pushDirVariants(customPath);
+  }
+  if (process.env.LOL_PATH) {
+    pushDirVariants(process.env.LOL_PATH);
+  }
+
+  // Common WeGame / Tencent CN & Riot install roots across drives C-G
+  const drives = ['C:', 'D:', 'E:', 'F:', 'G:'];
+  const relPaths = [
+    'WeGameApps\\英雄联盟\\LeagueClient\\lockfile',
+    'WeGame\\WeGameApps\\英雄联盟\\LeagueClient\\lockfile',
+    '英雄联盟\\LeagueClient\\lockfile',
+    'Tencent Games\\英雄联盟\\LeagueClient\\lockfile',
+    'Tencent\\英雄联盟\\LeagueClient\\lockfile',
+    'Program Files\\腾讯游戏\\英雄联盟\\LeagueClient\\lockfile',
+    'Program Files (x86)\\腾讯游戏\\英雄联盟\\LeagueClient\\lockfile',
+    'Program Files\\WeGameApps\\英雄联盟\\LeagueClient\\lockfile',
+    'Games\\英雄联盟\\LeagueClient\\lockfile',
+    'Riot Games\\League of Legends\\lockfile',
+  ];
+
+  for (const drive of drives) {
+    for (const rel of relPaths) {
+      candidates.push(`${drive}\\${rel}`);
+    }
+  }
+
+  return [...new Set(candidates)];
+}
+
+async function parseLockfile(filePath) {
+  try {
+    const raw = (await fs.readFile(filePath, 'utf8')).trim();
+    // Format: LeagueClient:PID:PORT:PASSWORD:https
+    const parts = raw.split(':');
+    if (parts.length < 5) return null;
+    const pid = Number(parts[1]);
+    const port = Number(parts[2]);
+    const password = parts[3];
+    if (!port || !password) return null;
+
+    // Verify the PID is still alive (or port responds) so stale lockfiles are ignored
+    if (pid > 0) {
+      try {
+        process.kill(pid, 0);
+      } catch (err) {
+        // EPERM means process EXISTS (often elevated WeGame process!), ESRCH means dead!
+        if (err && err.code === 'ESRCH') {
+          return null;
+        }
+      }
+    }
+
+    return {
+      port,
+      password,
+      source: 'lockfile',
+      lockfilePath: filePath,
+    };
+  } catch {
+    return null;
+  }
+}
+
+class LcuService {
+  constructor() {
+    this.credentials = null;
+    this.lastCredentialScan = 0;
+    this.demoState = null;
+    this.config = {
+      lolPath: '',
+      enabled: true,
+    };
+    this.championResolver = null; // optional fn(name) => championId
+    this.state = {
+      connected: false,
+      demoMode: false,
+      enabled: true,
+      connectionSource: '',
+      detectedLockfile: '',
+      phase: 'None',
+      phaseLabel: '未检测到运行中的 LOL 客户端',
+      summonerName: '',
+      myChampionId: null,
+      myTeamChampionIds: [],
+      benchChampionIds: [],
+      inGameChampionName: '',
+      lastUpdated: new Date().toISOString(),
+    };
+    this.pollTimer = null;
+    this.isPolling = false;
+    this._loadConfig();
+  }
+
+  setChampionResolver(fn) {
+    this.championResolver = fn;
+  }
+
+  async _loadConfig() {
+    try {
+      const raw = await fs.readFile(CONFIG_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      this.config = {
+        lolPath: typeof parsed.lolPath === 'string' ? parsed.lolPath : '',
+        enabled: parsed.enabled !== false,
+      };
+      this.state.enabled = this.config.enabled;
+    } catch {
+      // default config
+    }
+  }
+
+  async _saveConfig() {
+    await fs.writeFile(CONFIG_FILE, JSON.stringify(this.config, null, 2), 'utf8');
+  }
+
+  getConfig() {
+    return {
+      ...this.config,
+      detectedLockfile: this.state.detectedLockfile || '',
+      connectionSource: this.state.connectionSource || '',
+    };
+  }
+
+  async updateConfig({ lolPath, enabled }) {
+    if (typeof lolPath === 'string') {
+      this.config.lolPath = lolPath.trim();
+    }
+    if (typeof enabled === 'boolean') {
+      this.config.enabled = enabled;
+      this.state.enabled = enabled;
+      if (!enabled) {
+        this.credentials = null;
+        this.state = {
+          ...this.state,
+          connected: false,
+          enabled: false,
+          connectionSource: '',
+          phase: 'None',
+          phaseLabel: '纯查表模式（已关闭客户端连接）',
+          myChampionId: null,
+          myTeamChampionIds: [],
+          benchChampionIds: [],
+          inGameChampionName: '',
+          lastUpdated: new Date().toISOString(),
+        };
+      }
+    }
+    await this._saveConfig();
+    this.credentials = null;
+    this.lastCredentialScan = 0;
+    if (this.config.enabled && !this.demoState) {
+      await this.pollOnce();
+    }
+    return { config: this.getConfig(), status: this.getStatus() };
+  }
+
+  startPolling(intervalMs = 2500) {
+    if (this.pollTimer) return;
+    this.pollOnce();
+    this.pollTimer = setInterval(() => this.pollOnce(), intervalMs);
+  }
+
+  stopPolling() {
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
+  }
+
+  getStatus() {
+    if (this.demoState) {
+      return {
+        ...this.demoState,
+        demoMode: true,
+        connected: true,
+        enabled: this.config.enabled,
+        lastUpdated: new Date().toISOString(),
+      };
+    }
+    return { ...this.state, demoMode: false, enabled: this.config.enabled };
+  }
+
+  setDemoState({ enabled, championIds = [] }) {
+    if (!enabled) {
+      this.demoState = null;
+      return this.getStatus();
+    }
+    const pool = [...championIds];
+    const pickRandom = (count) => {
+      const picked = [];
+      while (picked.length < count && pool.length > 0) {
+        const idx = Math.floor(Math.random() * pool.length);
+        picked.push(pool.splice(idx, 1)[0]);
+      }
+      return picked;
+    };
+
+    const chosen = pickRandom(11);
+    const myChampionId = chosen[0] ?? 103;
+    const myTeamChampionIds = chosen.slice(0, 5);
+    const benchChampionIds = chosen.slice(5, 11);
+
+    this.demoState = {
+      connected: true,
+      demoMode: true,
+      connectionSource: 'demo',
+      detectedLockfile: '',
+      phase: 'ChampSelect',
+      phaseLabel: '演示模式 · 选人阶段（含骰子池）',
+      summonerName: '海克斯体验官',
+      myChampionId,
+      myTeamChampionIds,
+      benchChampionIds,
+      inGameChampionName: '',
+      lastUpdated: new Date().toISOString(),
+    };
+    return this.getStatus();
+  }
+
+  async _discoverRegistryPaths() {
+    if (process.platform !== 'win32') return [];
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          `
+          $paths = @()
+          foreach ($rk in @(
+            'HKCU:\\Software\\Tencent\\LOL',
+            'HKLM:\\SOFTWARE\\Tencent\\LOL',
+            'HKLM:\\SOFTWARE\\WOW6432Node\\Tencent\\LOL'
+          )) {
+            if (Test-Path $rk) {
+              $p = Get-ItemProperty $rk -ErrorAction SilentlyContinue
+              if ($p.InstallPath) { $paths += $p.InstallPath }
+              if ($p.installPath) { $paths += $p.installPath }
+            }
+          }
+          $paths | Select-Object -Unique
+          `,
+        ],
+        { timeout: 2500, windowsHide: true }
+      );
+      return (stdout || '')
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+    } catch {
+      return [];
+    }
+  }
+
+  async _discoverFromLockfile() {
+    const regPaths = await this._discoverRegistryPaths();
+    const candidates = [
+      ...buildCandidateLockfiles(this.config.lolPath),
+      ...regPaths.flatMap((p) => buildCandidateLockfiles(p)),
+    ];
+    const unique = [...new Set(candidates)];
+    for (const filePath of unique) {
+      const creds = await parseLockfile(filePath);
+      if (creds) {
+        return creds;
+      }
+    }
+    return null;
+  }
+
+  async _discoverFromProcess() {
+    if (process.platform !== 'win32') return null;
+    try {
+      const { stdout } = await execFileAsync(
+        'powershell.exe',
+        [
+          '-NoProfile',
+          '-NonInteractive',
+          '-Command',
+          "(Get-CimInstance Win32_Process -Filter \"Name='LeagueClientUx.exe'\" | Select-Object -First 1 -ExpandProperty CommandLine)",
+        ],
+        { timeout: 3000, windowsHide: true }
+      );
+
+      const cmd = (stdout || '').trim();
+      if (!cmd) return null;
+
+      const portMatch = cmd.match(/--app-port=(\d+)/);
+      const tokenMatch = cmd.match(/--remoting-auth-token=([\w-]+)/);
+      if (!portMatch || !tokenMatch) return null;
+
+      return {
+        port: Number(portMatch[1]),
+        password: tokenMatch[1],
+        source: 'process',
+        lockfilePath: '',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async _discoverCredentials() {
+    // Strategy 1: Admin-free lockfile discovery (works even when WeGame launches LOL as Admin!)
+    const lockCreds = await this._discoverFromLockfile();
+    if (lockCreds) return lockCreds;
+
+    // Strategy 2: Fallback to process command line
+    return this._discoverFromProcess();
+  }
+
+  async _probeLiveClientInGame() {
+    try {
+      const live = await liveClientRequest('/liveclientdata/allgamedata');
+      const activeName =
+        live?.activePlayer?.riotIdGameName ||
+        live?.activePlayer?.summonerName ||
+        live?.activePlayer?.riotId;
+      const activePlayer = (live?.allPlayers || []).find(
+        (p) =>
+          (activeName && (p.riotIdGameName === activeName || p.summonerName === activeName || p.riotId === activeName)) ||
+          (live?.activePlayer?.riotId && p.riotId === live.activePlayer.riotId)
+      );
+      if (activePlayer?.championName) {
+        const champName = activePlayer.championName;
+        const resolvedId = this.championResolver ? this.championResolver(champName) : null;
+        return { champName, championId: resolvedId };
+      }
+    } catch {
+      // not in game
+    }
+    return null;
+  }
+
+  async pollOnce() {
+    if (this.isPolling || this.demoState) return;
+    if (!this.config.enabled) {
+      this.state = {
+        ...this.state,
+        connected: false,
+        enabled: false,
+        phase: 'None',
+        phaseLabel: '纯查表模式（已关闭客户端连接）',
+        lastUpdated: new Date().toISOString(),
+      };
+      return;
+    }
+
+    this.isPolling = true;
+    try {
+      const now = Date.now();
+      if (!this.credentials && now - this.lastCredentialScan > 4500) {
+        this.lastCredentialScan = now;
+        this.credentials = await this._discoverCredentials();
+      }
+
+      if (!this.credentials) {
+        // Even if LCU isn't connected, try Riot Live Client Data API (port 2999) in case user is already in-game!
+        const liveInGame = await this._probeLiveClientInGame();
+        if (liveInGame) {
+          this.state = {
+            ...this.state,
+            connected: true,
+            connectionSource: 'liveclient',
+            phase: 'InProgress',
+            phaseLabel: '对局进行中（实时接口）',
+            myChampionId: liveInGame.championId || this.state.myChampionId,
+            inGameChampionName: liveInGame.champName,
+            lastUpdated: new Date().toISOString(),
+          };
+          return;
+        }
+
+        this.state = {
+          ...this.state,
+          connected: false,
+          connectionSource: '',
+          phase: 'None',
+          phaseLabel: '未检测到运行中的 LOL 客户端',
+          myChampionId: null,
+          myTeamChampionIds: [],
+          benchChampionIds: [],
+          inGameChampionName: '',
+          lastUpdated: new Date().toISOString(),
+        };
+        return;
+      }
+
+      const phaseRaw = await lcuRequest({
+        ...this.credentials,
+        endpoint: '/lol-gameflow/v1/gameflow-phase',
+      });
+      const phase =
+        typeof phaseRaw === 'string' ? phaseRaw.replace(/"/g, '') : String(phaseRaw || 'None');
+
+      let summonerName = this.state.summonerName;
+      if (!summonerName) {
+        try {
+          const me = await lcuRequest({
+            ...this.credentials,
+            endpoint: '/lol-summoner/v1/current-summoner',
+          });
+          summonerName = me?.gameName
+            ? `${me.gameName}${me.tagLine ? `#${me.tagLine}` : ''}`
+            : me?.displayName || '';
+        } catch {
+          // optional
+        }
+      }
+
+      let myChampionId = null;
+      let myTeamChampionIds = [];
+      let benchChampionIds = [];
+      let inGameChampionName = '';
+
+      if (phase === 'ChampSelect') {
+        try {
+          const session = await lcuRequest({
+            ...this.credentials,
+            endpoint: '/lol-champ-select/v1/session',
+          });
+          const localCellId = session?.localPlayerCellId;
+          const myTeam = Array.isArray(session?.myTeam) ? session.myTeam : [];
+          const me = myTeam.find((m) => m.cellId === localCellId);
+          if (me?.championId && me.championId > 0) {
+            myChampionId = me.championId;
+          }
+          myTeamChampionIds = myTeam
+            .map((m) => m.championId)
+            .filter((id) => typeof id === 'number' && id > 0);
+          benchChampionIds = (session?.benchChampions || [])
+            .map((b) => b.championId)
+            .filter((id) => typeof id === 'number' && id > 0);
+        } catch {
+          // momentary transition
+        }
+      } else if (phase === 'InProgress' || phase === 'GameStart') {
+        myChampionId = this.state.myChampionId;
+        const liveInGame = await this._probeLiveClientInGame();
+        if (liveInGame) {
+          inGameChampionName = liveInGame.champName;
+          if (liveInGame.championId) {
+            myChampionId = liveInGame.championId;
+          }
+        }
+      }
+
+      this.state = {
+        connected: true,
+        demoMode: false,
+        enabled: true,
+        connectionSource: this.credentials.source || 'lockfile',
+        detectedLockfile: this.credentials.lockfilePath || '',
+        phase,
+        phaseLabel: PHASE_LABELS[phase] || phase,
+        summonerName,
+        myChampionId,
+        myTeamChampionIds,
+        benchChampionIds,
+        inGameChampionName,
+        lastUpdated: new Date().toISOString(),
+      };
+    } catch {
+      this.credentials = null;
+      this.state = {
+        ...this.state,
+        connected: false,
+        connectionSource: '',
+        phase: 'None',
+        phaseLabel: '未检测到运行中的 LOL 客户端',
+        myChampionId: null,
+        myTeamChampionIds: [],
+        benchChampionIds: [],
+        inGameChampionName: '',
+        lastUpdated: new Date().toISOString(),
+      };
+    } finally {
+      this.isPolling = false;
+    }
+  }
+}
+
+export const lcuService = new LcuService();
