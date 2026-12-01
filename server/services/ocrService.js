@@ -396,6 +396,11 @@ class OcrService {
       const proc = spawn(runtime.overlayCommand, runtime.overlayArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
+        env: {
+          ...process.env,
+          PYTHONUTF8: '1',
+          PYTHONIOENCODING: 'utf-8',
+        },
       });
 
       this.overlayProc = proc;
@@ -468,6 +473,15 @@ class OcrService {
     if (!ocrRes || !ocrRes.ok) {
       this.state.lastError = ocrRes?.error || 'OCR 扫描失败';
       return { detectedCards: [], elapsedMs: 0, error: this.state.lastError };
+    }
+
+    if (ocrRes.skipped && ocrRes.reason === 'not_in_game') {
+      this.emptyStreak = 0;
+      if (!this.state.isPreview) {
+        this.state.detectedCards = [];
+        this._sendToOverlay({ cmd: 'hide' });
+      }
+      return { detectedCards: [], skipped: true, reason: 'not_in_game', elapsedMs: 0 };
     }
 
     const overview = await dataService.getOverview();
@@ -583,7 +597,7 @@ class OcrService {
       if (!this.autoRunning || this.isScanning || this.state.isPreview) return;
       this.isScanning = true;
       try {
-        const ocrRes = await this._sendWorkerCommand({ cmd: 'scan' });
+        const ocrRes = await this._sendWorkerCommand({ cmd: 'scan', onlyInGame: true });
         await this._processOcrResult(ocrRes, { minCards: 2 });
       } catch (err) {
         this.state.lastError = err.message;

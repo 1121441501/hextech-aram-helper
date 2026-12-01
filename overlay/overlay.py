@@ -10,6 +10,7 @@ Zero DLL injection, zero memory access, zero game hooking.
 import ctypes
 from ctypes import wintypes
 import json
+import os
 import queue
 import sys
 import threading
@@ -37,6 +38,8 @@ SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
 WM_HOTKEY = 0x0312
 VK_F8 = 0x77
 VK_F9 = 0x78
@@ -47,10 +50,57 @@ TRANSPARENT_COLOR = "#010203"
 
 def emit(obj):
     try:
-        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-        sys.stdout.flush()
+        payload = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write(payload)
+            buf.flush()
+        else:
+            sys.stdout.write(payload.decode("utf-8", errors="replace"))
+            sys.stdout.flush()
     except Exception:
         pass
+
+
+def is_game_foreground():
+    """Return True only when the active foreground window belongs to the LoL game client."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+
+        # 1. Check Win32 window class (works even when game runs elevated as Admin!)
+        cls_buf = ctypes.create_unicode_buffer(256)
+        if user32.GetClassNameW(hwnd, cls_buf, 256) > 0:
+            if cls_buf.value == "RiotWindowClass":
+                return True
+
+        # 2. Check window title (fallback)
+        title_buf = ctypes.create_unicode_buffer(256)
+        if user32.GetWindowTextW(hwnd, title_buf, 256) > 0:
+            if "League of Legends (TM) Client" in title_buf.value:
+                return True
+
+        # 3. Check executable image name via PROCESS_QUERY_LIMITED_INFORMATION (works on elevated processes)
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            kernel32 = ctypes.windll.kernel32
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if hproc:
+                try:
+                    size = wintypes.DWORD(512)
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(size)):
+                        exe_name = os.path.basename(exe_buf.value).lower()
+                        if exe_name == "league of legends.exe":
+                            return True
+                finally:
+                    kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return False
 
 
 def fmt_pct(v, digits=2):
@@ -118,6 +168,11 @@ def start_hotkey_listener():
 class HextechOverlay:
     def __init__(self):
         self.cmd_queue = queue.Queue()
+        self.active_payload = None
+        self.is_preview = False
+        self.is_visible = False
+        self.fg_tick = 0
+
         self.root = tk.Tk()
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
@@ -174,14 +229,31 @@ class HextechOverlay:
 
     def _start_stdin_reader(self):
         def reader():
-            for raw in sys.stdin:
-                line = raw.strip()
-                if not line:
-                    continue
-                try:
-                    self.cmd_queue.put(json.loads(line))
-                except Exception:
-                    pass
+            stream = getattr(sys.stdin, "buffer", None)
+            if stream is not None:
+                for raw_bytes in stream:
+                    line = raw_bytes.decode("utf-8", errors="replace").strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                        self.cmd_queue.put(msg)
+                        if msg.get("cmd") == "quit":
+                            return
+                    except Exception:
+                        pass
+            else:
+                for raw in sys.stdin:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        msg = json.loads(line)
+                        self.cmd_queue.put(msg)
+                        if msg.get("cmd") == "quit":
+                            return
+                    except Exception:
+                        pass
             self.cmd_queue.put({"cmd": "quit"})
 
         t = threading.Thread(target=reader, daemon=True)
@@ -204,12 +276,30 @@ class HextechOverlay:
         ]
         return self.canvas.create_polygon(points, smooth=True, **kwargs)
 
+    def _hide_window(self, clear_payload=False):
+        if clear_payload:
+            self.active_payload = None
+            self.is_preview = False
+            self.canvas.delete("all")
+        if self.is_visible:
+            self.root.withdraw()
+            self.is_visible = False
+
+    def _show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self._apply_click_through()
+        self.is_visible = True
+
     def _render_cards(self, payload):
         self.canvas.delete("all")
         cards = payload.get("cards") or []
         if not cards:
-            self.root.withdraw()
+            self._hide_window(clear_payload=True)
             return
+
+        self.active_payload = payload
+        self.is_preview = bool(payload.get("isPreview"))
 
         # Refresh screen size in case resolution changed
         sw = self.root.winfo_screenwidth()
@@ -219,11 +309,27 @@ class HextechOverlay:
             self.root.geometry(f"{sw}x{sh}+0+0")
             self.canvas.configure(width=sw, height=sh)
 
-        champ_name = payload.get("championName") or ""
-        is_preview = bool(payload.get("isPreview"))
+        # Scale layout cleanly with physical resolution (1080p=1.0, 1440p=1.33, 4K=1.65)
+        scale = max(1.0, min(1.75, sh / 1080.0))
+        def px(val):
+            return int(round(val * scale))
 
-        badge_w = 248
-        badge_h = 122
+        # Negative Tk font sizes specify exact pixels (immune to Windows DPI double-scaling)
+        font_banner = ("Microsoft YaHei UI", -px(14), "bold")
+        font_best_tag = ("Microsoft YaHei UI", -px(13), "bold")
+        font_rank = ("Microsoft YaHei UI", -px(12), "bold")
+        font_rarity = ("Microsoft YaHei UI", -px(12), "bold")
+        font_name = ("Microsoft YaHei UI", -px(15), "bold")
+        font_wr = ("Segoe UI", -px(30), "bold")
+        font_lift = ("Microsoft YaHei UI", -px(13), "bold")
+        font_sub = ("Microsoft YaHei UI", -px(12))
+
+        champ_name = payload.get("championName") or ""
+
+        badge_w = px(276)
+        badge_h = px(132)
+        gap_x = px(16)
+        margin = px(16)
 
         # Compute target rects above each recognized augment card
         placements = []
@@ -242,40 +348,42 @@ class HextechOverlay:
 
             x1 = int(anchor_cx - badge_w / 2)
             # Place cleanly ABOVE the augment title
-            y1 = int(anchor_y - badge_h - 24)
-            if y1 < 24:
-                y1 = int(anchor_y + 48)
+            y1 = int(anchor_y - badge_h - px(24))
+            if y1 < px(56):
+                y1 = int(anchor_y + px(48))
 
-            x1 = max(16, min(sw - badge_w - 16, x1))
-            y1 = max(16, min(sh - badge_h - 16, y1))
+            x1 = max(margin, min(sw - badge_w - margin, x1))
+            y1 = max(margin, min(sh - badge_h - margin, y1))
             placements.append([x1, y1, card])
 
         # Prevent horizontal overlap between adjacent badges
         placements.sort(key=lambda item: item[0])
         for i in range(1, len(placements)):
             prev_x = placements[i - 1][0]
-            if placements[i][0] < prev_x + badge_w + 14:
-                placements[i][0] = min(sw - badge_w - 16, prev_x + badge_w + 14)
+            if placements[i][0] < prev_x + badge_w + gap_x:
+                placements[i][0] = min(sw - badge_w - margin, prev_x + badge_w + gap_x)
 
-        # Optional subtle top banner during preview or active detection
+        # Top banner sized to fit its text cleanly
         banner_text = (
             f"海克斯大乱斗助手 · 悬浮窗预览（{champ_name} · 10秒后自动隐藏，按 F10 立即关闭）"
-            if is_preview
+            if self.is_preview
             else f"海克斯大乱斗助手 · {champ_name} 实时胜率识别（F8 手动扫 / F10 隐藏）"
         )
-        bx1 = max(20, int(sw / 2 - 260))
-        bx2 = min(sw - 20, int(sw / 2 + 260))
-        by1 = max(14, min(p[1] for p in placements) - 42)
-        if by1 >= 12:
+        banner_half_w = px(320) if self.is_preview else px(290)
+        banner_h = px(34)
+        bx1 = max(margin, int(sw / 2 - banner_half_w))
+        bx2 = min(sw - margin, int(sw / 2 + banner_half_w))
+        by1 = max(px(12), min(p[1] for p in placements) - px(48))
+        if by1 >= px(10):
             self._draw_rounded_rect(
-                bx1, by1, bx2, by1 + 30, r=10, fill="#09101E", outline="#C8AA6E", width=1
+                bx1, by1, bx2, by1 + banner_h, r=px(10), fill="#09101E", outline="#C8AA6E", width=1
             )
             self.canvas.create_text(
                 (bx1 + bx2) // 2,
-                by1 + 15,
+                by1 + banner_h // 2,
                 text=banner_text,
                 fill="#F0E6D2",
-                font=("Microsoft YaHei UI", 10, "bold"),
+                font=font_banner,
             )
 
         for x1, y1, card in placements:
@@ -294,121 +402,126 @@ class HextechOverlay:
 
             if is_best:
                 self._draw_rounded_rect(
-                    x1 - 4, y1 - 4, x2 + 4, y2 + 4, r=15, fill="", outline="#0AC8B9", width=3
+                    x1 - px(4), y1 - px(4), x2 + px(4), y2 + px(4),
+                    r=px(15), fill="", outline="#0AC8B9", width=max(2, px(3))
                 )
                 self._draw_rounded_rect(
-                    x1, y1, x2, y2, r=12, fill="#0A1E29", outline="#F5C518", width=2
+                    x1, y1, x2, y2, r=px(12), fill="#0A1E29", outline="#F5C518", width=2
                 )
                 self._draw_rounded_rect(
-                    x1 + 10, y1 - 14, x2 - 10, y1 + 14, r=9, fill="#0AC8B9", outline="#F5C518", width=1
+                    x1 + px(12), y1 - px(14), x2 - px(12), y1 + px(14),
+                    r=px(9), fill="#0AC8B9", outline="#F5C518", width=1
                 )
                 self.canvas.create_text(
                     (x1 + x2) // 2,
                     y1,
                     text="★ 胜率最高 · 推荐选这个",
                     fill="#070B14",
-                    font=("Microsoft YaHei UI", 10, "bold"),
+                    font=font_best_tag,
                 )
             elif is_trap:
                 self._draw_rounded_rect(
-                    x1, y1, x2, y2, r=12, fill="#1E0C12", outline="#F87171", width=2
+                    x1, y1, x2, y2, r=px(12), fill="#1E0C12", outline="#F87171", width=2
                 )
                 self.canvas.create_text(
-                    x1 + 14,
-                    y1 + 15,
+                    x1 + px(14),
+                    y1 + px(17),
                     anchor="w",
                     text=f"⚠ #{card.get('compareRank', 3)} 慎选/低胜率",
                     fill="#FCA5A5",
-                    font=("Microsoft YaHei UI", 9, "bold"),
+                    font=font_rank,
                 )
             else:
                 self._draw_rounded_rect(
-                    x1, y1, x2, y2, r=12, fill="#0B1220", outline="#64748B", width=2
+                    x1, y1, x2, y2, r=px(12), fill="#0B1220", outline="#64748B", width=2
                 )
                 self.canvas.create_text(
-                    x1 + 14,
-                    y1 + 15,
+                    x1 + px(14),
+                    y1 + px(17),
                     anchor="w",
                     text=f"#{card.get('compareRank', 2)} {verdict or '备选'}",
                     fill="#CBD5E1",
-                    font=("Microsoft YaHei UI", 9, "bold"),
+                    font=font_rank,
                 )
 
             # Rarity pill on top-right
             self.canvas.create_text(
-                x2 - 12,
-                y1 + (24 if is_best else 15),
+                x2 - px(14),
+                y1 + (px(28) if is_best else px(17)),
                 anchor="e",
                 text=rarity_lbl,
                 fill=rarity_color(rarity),
-                font=("Microsoft YaHei UI", 9, "bold"),
+                font=font_rarity,
             )
 
             # Augment name
             short_name = name if len(name) <= 10 else name[:10] + "…"
             self.canvas.create_text(
-                x1 + 14,
-                y1 + (38 if is_best else 36),
+                x1 + px(14),
+                y1 + (px(44) if is_best else px(40)),
                 anchor="w",
                 text=short_name,
                 fill="#F0E6D2",
-                font=("Microsoft YaHei UI", 11, "bold"),
+                font=font_name,
             )
 
             # Big Win Rate Number
             self.canvas.create_text(
-                x1 + 14,
-                y1 + 74,
+                x1 + px(14),
+                y1 + px(82),
                 anchor="w",
                 text=fmt_pct(wr),
                 fill=winrate_color(wr, is_best),
-                font=("Segoe UI", 22, "bold"),
+                font=font_wr,
             )
 
             # Lift + diff on the right side
             lift_color = "#34D399" if lift >= 0.01 else ("#F87171" if lift <= -0.02 else "#CBD5E1")
             self.canvas.create_text(
-                x2 - 12,
-                y1 + 66,
+                x2 - px(14),
+                y1 + px(72),
                 anchor="e",
                 text=f"增幅 {fmt_lift(lift)}",
                 fill=lift_color,
-                font=("Microsoft YaHei UI", 10, "bold"),
+                font=font_lift,
             )
 
             sub_right = f"登场 {fmt_pct(pick, 1)}" if is_best else f"差值 {fmt_lift(diff)}"
             self.canvas.create_text(
-                x2 - 12,
-                y1 + 86,
+                x2 - px(14),
+                y1 + px(94),
                 anchor="e",
                 text=sub_right,
                 fill="#94A3B8",
-                font=("Microsoft YaHei UI", 9),
+                font=font_sub,
             )
 
             # Bottom progress bar
-            bar_x1 = x1 + 14
-            bar_x2 = x2 - 14
-            bar_y = y2 - 14
-            self.canvas.create_rectangle(bar_x1, bar_y, bar_x2, bar_y + 5, fill="#1E293B", outline="")
+            bar_x1 = x1 + px(14)
+            bar_x2 = x2 - px(14)
+            bar_y = y2 - px(15)
+            bar_h = max(4, px(5))
+            self.canvas.create_rectangle(bar_x1, bar_y, bar_x2, bar_y + bar_h, fill="#1E293B", outline="")
             ratio = max(0.08, min(1.0, (wr - 0.35) * 3.1))
             fill_x2 = int(bar_x1 + (bar_x2 - bar_x1) * ratio)
             bar_fill = "#0AC8B9" if is_best else ("#EF4444" if is_trap else "#C8AA6E")
-            self.canvas.create_rectangle(bar_x1, bar_y, fill_x2, bar_y + 5, fill=bar_fill, outline="")
+            self.canvas.create_rectangle(bar_x1, bar_y, fill_x2, bar_y + bar_h, fill=bar_fill, outline="")
 
             # Small pointer triangle pointing down to the game card below
             mid_x = (x1 + x2) // 2
             self.canvas.create_polygon(
-                mid_x - 8, y2,
-                mid_x + 8, y2,
-                mid_x, y2 + 10,
+                mid_x - px(8), y2,
+                mid_x + px(8), y2,
+                mid_x, y2 + px(10),
                 fill="#0AC8B9" if is_best else ("#F87171" if is_trap else "#64748B"),
                 outline="",
             )
 
-        self.root.deiconify()
-        self.root.lift()
-        self._apply_click_through()
+        # For real in-game detections, only display while the LoL game window is in the foreground
+        if self.is_preview or is_game_foreground():
+            self._show_window()
+        else:
+            self._hide_window(clear_payload=False)
 
     def _poll_commands(self):
         try:
@@ -419,12 +532,23 @@ class HextechOverlay:
                     self.root.destroy()
                     return
                 elif cmd == "hide":
-                    self.canvas.delete("all")
-                    self.root.withdraw()
+                    self._hide_window(clear_payload=True)
                 elif cmd == "show":
                     self._render_cards(msg)
         except queue.Empty:
             pass
+
+        # Auto-hide/restore non-preview overlay within ~180ms when Alt-Tabbing out of or back into LoL
+        self.fg_tick += 1
+        if self.fg_tick >= 3:
+            self.fg_tick = 0
+            if self.active_payload and not self.is_preview:
+                in_game = is_game_foreground()
+                if self.is_visible and not in_game:
+                    self._hide_window(clear_payload=False)
+                elif (not self.is_visible) and in_game:
+                    self._show_window()
+
         self.root.after(60, self._poll_commands)
 
     def run(self):

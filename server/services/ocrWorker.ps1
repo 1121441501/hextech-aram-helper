@@ -6,20 +6,40 @@ Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
-# Enable Per-Monitor / System DPI awareness so screen capture coordinates match physical pixels
+# Enable Per-Monitor / System DPI awareness + foreground game window check
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
+using System.Text;
 public class DpiHelper {
     [DllImport("shcore.dll")]
     public static extern int SetProcessDpiAwareness(int value);
     [DllImport("user32.dll")]
     public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     public static void Enable() {
         try { SetProcessDpiAwareness(2); }
         catch {
             try { SetProcessDPIAware(); } catch {}
         }
+    }
+    public static bool IsLeagueGameForeground() {
+        IntPtr hwnd = GetForegroundWindow();
+        if (hwnd == IntPtr.Zero) return false;
+        StringBuilder cls = new StringBuilder(256);
+        if (GetClassName(hwnd, cls, cls.Capacity) > 0 && cls.ToString() == "RiotWindowClass") {
+            return true;
+        }
+        StringBuilder title = new StringBuilder(256);
+        if (GetWindowText(hwnd, title, title.Capacity) > 0 && title.ToString().Contains("League of Legends (TM) Client")) {
+            return true;
+        }
+        return false;
     }
 }
 "@
@@ -125,6 +145,19 @@ while ($true) {
     if ($req.cmd -eq 'quit') { break }
 
     if ($req.cmd -eq 'scan') {
+      if ($req.onlyInGame -eq $true -and -not [DpiHelper]::IsLeagueGameForeground()) {
+        $skipOut = @{
+          ok = $true
+          skipped = $true
+          reason = 'not_in_game'
+          elapsedMs = 0
+          words = @()
+        }
+        [Console]::Out.WriteLine(($skipOut | ConvertTo-Json -Compress))
+        [Console]::Out.Flush()
+        continue
+      }
+
       $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
       $screenW = $bounds.Width
       $screenH = $bounds.Height
