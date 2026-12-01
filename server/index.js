@@ -1,14 +1,28 @@
 import express from 'express';
 import cors from 'cors';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { dataService } from './services/dataService.js';
 import { lcuService } from './services/lcuService.js';
 import { ocrService } from './services/ocrService.js';
+import { runtime } from './services/runtime.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3721);
+
+function openBrowser(url) {
+  if (process.platform !== 'win32' || process.env.NO_OPEN_BROWSER === '1') return;
+  try {
+    const child = spawn('cmd.exe', ['/c', 'start', '', url], {
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+  } catch {
+    // ignore browser launch failure
+  }
+}
 
 const app = express();
 app.use(cors());
@@ -173,8 +187,8 @@ app.post('/api/ocr/clear', (_req, res) => {
   res.json(status);
 });
 
-// Serve built frontend in production / single-command mode
-const distDir = path.join(__dirname, '..', 'client', 'dist');
+// Serve built frontend in production / single-command / EXE mode
+const distDir = runtime.clientDistDir;
 if (fs.existsSync(distDir)) {
   app.use(express.static(distDir));
   app.get('/{*splat}', (_req, res) => {
@@ -190,8 +204,40 @@ dataService.getOverview().catch((err) => {
   console.warn('[Startup] Initial overview fetch warning:', err.message);
 });
 
-app.listen(PORT, '127.0.0.1', () => {
+const url = `http://127.0.0.1:${PORT}`;
+const server = app.listen(PORT, '127.0.0.1', () => {
+  if (runtime.isSea && process.stdout.isTTY) {
+    process.stdout.write('\x1b]0;海克斯大乱斗助手 (ARAM: Mayhem)\x07');
+  }
   console.log(`==================================================`);
-  console.log(`  海克斯大乱斗助手后端已启动: http://127.0.0.1:${PORT}`);
+  console.log(`  海克斯大乱斗助手已启动: ${url}`);
+  if (runtime.isSea) {
+    console.log(`  数据与缓存目录: ${runtime.dataDir}`);
+    console.log(`  游玩期间请保持本窗口运行，关闭窗口即可退出助手`);
+  }
   console.log(`==================================================`);
+  if (runtime.isSea) {
+    openBrowser(url);
+  }
 });
+
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.log(`海克斯大乱斗助手已在运行中（${url}），正在为你打开页面...`);
+    openBrowser(url);
+    setTimeout(() => process.exit(0), 1500);
+    return;
+  }
+  console.error('[Server error]', err);
+  process.exit(1);
+});
+
+function gracefulShutdown() {
+  lcuService.stopPolling();
+  ocrService.stopAutoScan(true);
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1000).unref();
+}
+
+process.on('SIGINT', gracefulShutdown);
+process.on('SIGTERM', gracefulShutdown);

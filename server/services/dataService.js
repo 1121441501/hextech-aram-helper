@@ -1,9 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { runtime } from './runtime.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_DIR = path.join(__dirname, '..', 'cache');
+const CACHE_DIR = runtime.cacheDir;
 const CHAMP_CACHE_DIR = path.join(CACHE_DIR, 'champions');
 
 const OVERVIEW_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours

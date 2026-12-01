@@ -1,13 +1,10 @@
 import { spawn } from 'node:child_process';
-import path from 'node:path';
 import readline from 'node:readline';
-import { fileURLToPath } from 'node:url';
 import { dataService } from './dataService.js';
 import { lcuService } from './lcuService.js';
+import { runtime } from './runtime.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const OCR_WORKER_SCRIPT = path.join(__dirname, 'ocrWorker.ps1');
-const OVERLAY_SCRIPT = path.join(__dirname, '..', '..', 'overlay', 'overlay.py');
+const OCR_WORKER_SCRIPT = runtime.ocrWorkerScript;
 
 function normalizeText(str) {
   if (!str) return '';
@@ -396,7 +393,7 @@ class OcrService {
   ensureOverlayRunning() {
     if (this.overlayProc && this.overlayRunning) return true;
     try {
-      const proc = spawn('python', ['-u', OVERLAY_SCRIPT], {
+      const proc = spawn(runtime.overlayCommand, runtime.overlayArgs, {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });

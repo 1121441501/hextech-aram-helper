@@ -2,12 +2,11 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import https from 'node:https';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { runtime } from './runtime.js';
 
 const execFileAsync = promisify(execFile);
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = path.join(__dirname, '..', 'config.json');
+const CONFIG_FILE = runtime.configFile;
 
 const localHttpsAgent = new https.Agent({
   rejectUnauthorized: false,
@@ -283,6 +282,7 @@ class LcuService {
   }
 
   async _saveConfig() {
+    await fs.mkdir(path.dirname(CONFIG_FILE), { recursive: true });
     await fs.writeFile(CONFIG_FILE, JSON.stringify(this.config, null, 2), 'utf8');
   }
 
