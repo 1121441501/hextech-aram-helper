@@ -1,4 +1,11 @@
 export type RarityKey = 'kPrismatic' | 'kGold' | 'kSilver';
+export type DataBand = 'all' | 'high' | 'mid' | 'casual';
+
+export interface BandOption {
+  key: DataBand;
+  label: string;
+  shortLabel: string;
+}
 
 export interface AugmentSlotStat {
   round: number;
@@ -91,6 +98,14 @@ export interface AugmentInfo {
 }
 
 export interface OverviewResponse {
+  source?: string;
+  sourceLabel?: string;
+  license?: string;
+  band?: DataBand;
+  bandLabel?: string;
+  availableBands?: BandOption[];
+  totalMatches?: number;
+  snapshotAt?: string;
   patch: string;
   ddv: string;
   updatedAt: string;

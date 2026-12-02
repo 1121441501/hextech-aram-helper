@@ -16,6 +16,7 @@ import type {
   ChampionAugmentStat,
   ChampionSummary,
   CompareItemResult,
+  DataBand,
   RarityKey,
 } from '../types';
 import {
@@ -32,6 +33,7 @@ import { AugmentIcon } from './AugmentIcon';
 interface AugmentComparatorProps {
   champions: ChampionSummary[];
   allAugments: AugmentInfo[];
+  band: DataBand;
   initialChampionId: number | null;
   initialAugmentIds?: number[];
   onSelectChampionDetail: (id: number) => void;
@@ -42,6 +44,7 @@ type RarityFilter = 'ALL' | RarityKey;
 export function AugmentComparator({
   champions,
   allAugments,
+  band,
   initialChampionId,
   initialAugmentIds,
   onSelectChampionDetail,
@@ -86,7 +89,7 @@ export function AugmentComparator({
   useEffect(() => {
     let cancelled = false;
     setPoolLoading(true);
-    fetchChampionDetail(championId)
+    fetchChampionDetail(championId, false, band)
       .then((res) => {
         if (!cancelled) setChampPoolAugments(res.allAugments || []);
       })
@@ -99,7 +102,7 @@ export function AugmentComparator({
     return () => {
       cancelled = true;
     };
-  }, [championId]);
+  }, [championId, band]);
 
   const selectedChamp = useMemo(
     () => champions.find((c) => c.id === championId) || champions[0],
@@ -122,6 +125,7 @@ export function AugmentComparator({
       championId,
       augmentIds: activeAugmentIds,
       round,
+      band,
     })
       .then((res) => {
         if (!cancelled) setCompareResults(res.items || []);
@@ -135,7 +139,7 @@ export function AugmentComparator({
     return () => {
       cancelled = true;
     };
-  }, [championId, activeAugmentIds, round]);
+  }, [championId, activeAugmentIds, round, band]);
 
   const resultById = useMemo(
     () => new Map(compareResults.map((r) => [r.id, r])),

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   Hexagon,
+  Layers,
   Loader2,
   RefreshCw,
   Scale,
@@ -29,19 +30,28 @@ import { ChampionDetailView } from './components/ChampionDetailView';
 import { ChampionTierList } from './components/ChampionTierList';
 import { LcuBanner } from './components/LcuBanner';
 import { OcrOverlayPanel } from './components/OcrOverlayPanel';
-import type { LcuConfig, LcuStatus, OcrStatus, OverviewResponse } from './types';
+import type { DataBand, LcuConfig, LcuStatus, OcrStatus, OverviewResponse } from './types';
 
 type ActiveView = 'tierlist' | 'champion' | 'compare' | 'augments';
 
+const BAND_OPTIONS: { key: DataBand; label: string; shortLabel: string }[] = [
+  { key: 'all', label: '国服全体', shortLabel: '全体' },
+  { key: 'high', label: '前5%高分局 (≥2400)', shortLabel: '前5%高分' },
+  { key: 'mid', label: '中分局 (1600–2400)', shortLabel: '中分局' },
+  { key: 'casual', label: '娱乐局 (<1600)', shortLabel: '娱乐局' },
+];
+
 export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [band, setBand] = useState<DataBand>('all');
+  const [bandSwitching, setBandSwitching] = useState(false);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
 
   const [view, setView] = useState<ActiveView>('tierlist');
-  const [selectedChampionId, setSelectedChampionId] = useState<number>(103); // Default Ahri
-  const [compareChampionId, setCompareChampionId] = useState<number | null>(103);
+  const [selectedChampionId, setSelectedChampionId] = useState<number>(157); // Default Yasuo (#1 CN)
+  const [compareChampionId, setCompareChampionId] = useState<number | null>(157);
   const [comparePresetAugs, setComparePresetAugs] = useState<number[] | undefined>(undefined);
 
   const [lcu, setLcu] = useState<LcuStatus | null>(null);
@@ -51,23 +61,32 @@ export default function App() {
   const lastAutoChampRef = useRef<number | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const loadOverview = useCallback(async (force = false) => {
-    try {
-      if (!force) setLoading(true);
-      setError('');
-      const data = await fetchOverview(force);
-      setOverview(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载数据失败');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const loadOverview = useCallback(
+    async (force = false, targetBand: DataBand = band) => {
+      try {
+        if (!force && !overview) setLoading(true);
+        else setBandSwitching(true);
+        setError('');
+        const data = await fetchOverview(force, targetBand);
+        setOverview(data);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '加载国服数据失败');
+      } finally {
+        setLoading(false);
+        setBandSwitching(false);
+      }
+    },
+    [band, overview]
+  );
 
   useEffect(() => {
-    loadOverview(false);
+    loadOverview(false, band);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [band]);
+
+  useEffect(() => {
     fetchLcuConfig().then(setLcuConfig).catch(() => {});
-  }, [loadOverview]);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -98,9 +117,10 @@ export default function App() {
     };
   }, []);
 
+  // Keep backend OCR context synced with selected champion & selected CN Elo band
   useEffect(() => {
-    updateOcrContext({ championId: selectedChampionId }).catch(() => {});
-  }, [selectedChampionId]);
+    updateOcrContext({ championId: selectedChampionId, band }).catch(() => {});
+  }, [selectedChampionId, band]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -170,16 +190,20 @@ export default function App() {
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
-      await triggerRefresh();
-      await loadOverview(true);
+      await triggerRefresh(band);
+      await loadOverview(true, band);
     } finally {
       setRefreshing(false);
     }
   };
 
+  const matchLabel = overview?.totalMatches
+    ? `${Math.round(overview.totalMatches / 10000).toLocaleString('zh-CN')}万局`
+    : '';
+
   return (
     <div className="min-h-screen flex flex-col">
-      <header className="sticky top-0 z-40 border-b border-[#C8AA6E]/20 bg-[#070B14]/90 backdrop-blur-md">
+      <header className="sticky top-0 z-40 border-b border-[#C8AA6E]/20 bg-[#070B14]/92 backdrop-blur-md">
         <div className="max-w-7xl mx-auto px-3 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
           <button
             type="button"
@@ -194,7 +218,7 @@ export default function App() {
                 海克斯大乱斗助手
               </div>
               <div className="text-[10px] text-slate-400 tracking-wider uppercase hidden sm:block">
-                ARAM: Mayhem Analytics
+                国服七大区数据 · ARAM: Mayhem
               </div>
             </div>
           </button>
@@ -231,18 +255,54 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             {overview && (
               <span className="text-xs px-2 py-1 rounded-lg bg-[#0AC8B9]/12 border border-[#0AC8B9]/35 text-[#0AC8B9] font-mono">
-                Patch {overview.patch}
+                国服 {overview.patch}
+                {matchLabel ? ` · ${matchLabel}` : ''}
               </span>
             )}
             <button
               type="button"
               onClick={handleManualRefresh}
               disabled={refreshing}
-              title="强制从线上刷新最新海克斯大乱斗胜率数据"
+              title="强制从线上刷新最新国服海克斯大乱斗胜率数据"
               className="p-1.5 sm:p-2 rounded-lg bg-slate-800/70 border border-slate-700/80 text-slate-300 hover:text-[#F0E6D2] hover:border-[#C8AA6E]/50 transition cursor-pointer disabled:opacity-50"
             >
               <RefreshCw className={`w-4 h-4 ${refreshing ? 'animate-spin text-[#0AC8B9]' : ''}`} />
             </button>
+          </div>
+        </div>
+
+        {/* CN Server Elo Band Switcher Strip */}
+        <div className="border-t border-slate-800/70 bg-[#080D18]/80">
+          <div className="max-w-7xl mx-auto px-3 sm:px-6 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <span className="text-slate-400 inline-flex items-center gap-1 mr-1">
+                <Layers className="w-3.5 h-3.5 text-[#C8AA6E]" />
+                国服分段口径:
+              </span>
+              {BAND_OPTIONS.map((opt) => {
+                const active = band === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    disabled={bandSwitching}
+                    onClick={() => setBand(opt.key)}
+                    title={opt.label}
+                    className={`px-2.5 py-0.5 rounded-lg transition cursor-pointer ${
+                      active
+                        ? 'bg-[#0AC8B9]/20 text-[#0AC8B9] border border-[#0AC8B9]/50 font-semibold'
+                        : 'bg-slate-900/80 text-slate-400 border border-slate-800 hover:text-slate-200 hover:border-slate-700'
+                    }`}
+                  >
+                    {opt.shortLabel}
+                  </button>
+                );
+              })}
+              {bandSwitching && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0AC8B9] ml-1" />}
+            </div>
+            <div className="text-[11px] text-slate-500 hidden sm:block">
+              切换分段后，英雄榜、详情、三选一及局内 OCR 悬浮窗将同步按该分段胜率计算
+            </div>
           </div>
         </div>
       </header>
@@ -252,10 +312,10 @@ export default function App() {
           <div className="hextech-panel rounded-2xl py-28 flex flex-col items-center justify-center gap-3.5 text-slate-300">
             <Loader2 className="w-9 h-9 animate-spin text-[#0AC8B9]" />
             <div className="text-sm font-medium">
-              正在拉取海克斯大乱斗实时胜率与国服官方中文资源...
+              正在拉取国服七大区海克斯大乱斗真实数据（3,585 万局样本）...
             </div>
             <p className="text-xs text-slate-500">
-              首次启动会自动缓存到本地，后续打开秒级加载
+              首次启动会自动缓存到本地，后续打开与局内悬浮窗 0ms 秒级响应
             </p>
           </div>
         ) : error || !overview ? (
@@ -263,7 +323,7 @@ export default function App() {
             <p className="text-rose-400 font-medium">{error || '数据加载异常'}</p>
             <button
               type="button"
-              onClick={() => loadOverview(true)}
+              onClick={() => loadOverview(true, band)}
               className="px-4 py-2 rounded-xl bg-[#0AC8B9] text-[#070B14] text-sm font-semibold hover:bg-[#22dfd0] transition cursor-pointer"
             >
               重试拉取数据
@@ -289,6 +349,7 @@ export default function App() {
               onStartAuto={async () => {
                 const st = await startOcrAuto({
                   championId: activeOcrChampion?.id || selectedChampionId,
+                  band,
                 });
                 setOcr(st);
               }}
@@ -301,7 +362,7 @@ export default function App() {
                 setOcr(res.status);
               }}
               onTestPreview={async () => {
-                const res = await testOcrOverlay(activeOcrChampion?.id || selectedChampionId);
+                const res = await testOcrOverlay(activeOcrChampion?.id || selectedChampionId, band);
                 setOcr(res.status);
               }}
               onClearOverlay={async () => {
@@ -323,6 +384,7 @@ export default function App() {
             {view === 'champion' && (
               <ChampionDetailView
                 championId={selectedChampionId}
+                band={band}
                 allChampions={overview.champions}
                 onBack={() => setView('tierlist')}
                 onSelectChampion={handleSelectChampion}
@@ -334,6 +396,7 @@ export default function App() {
               <AugmentComparator
                 champions={overview.champions}
                 allAugments={overview.augments}
+                band={band}
                 initialChampionId={compareChampionId || selectedChampionId}
                 initialAugmentIds={comparePresetAugs}
                 onSelectChampionDetail={handleSelectChampion}
@@ -351,8 +414,17 @@ export default function App() {
         )}
       </main>
 
-      <footer className="border-t border-slate-800/70 py-4 text-center text-xs text-slate-500">
-        海克斯大乱斗助手 · 实时胜率源自 ARAM: Mayhem 公开统计 &amp; OP.GG，图标与中文文案源自 Riot DataDragon / CommunityDragon
+      <footer className="border-t border-slate-800/70 py-4 px-4 text-center text-xs text-slate-500">
+        海克斯大乱斗助手 · 国服数据源自{' '}
+        <a
+          href="https://github.com/czgreat/aramhex-data"
+          target="_blank"
+          rel="noreferrer"
+          className="text-[#C8AA6E] hover:underline"
+        >
+          czgreat/aramhex-data
+        </a>{' '}
+        (CC BY-NC 4.0) · 图标与中文资料源自 Riot DataDragon / CommunityDragon &amp; OP.GG
       </footer>
     </div>
   );

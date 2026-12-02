@@ -172,7 +172,7 @@ npm run build:exe
 
 ## 数据来源
 
-- **海克斯大乱斗模式统计数据**：ARAM: Mayhem 公开统计接口（本地自动缓存 3 小时，支持页面右上角手动刷新）
+- **国服海克斯大乱斗核心胜率数据**：[czgreat/aramhex-data](https://github.com/czgreat/aramhex-data)（**CC BY-NC 4.0** 协议，国服七大区 3,585 万+ 有效对局样本，支持「全体 / 前5%高分 / 中分局 / 娱乐局」四档分段切换，自动双路拉取 GitHub Raw / jsDelivr CDN 并缓存到本地）
 - **官方简体中文名称、描述与图标**：Riot Games DataDragon & CommunityDragon（`zh_CN`）
 - **技能加点顺序**：OP.GG ARAM 公开统计接口
 

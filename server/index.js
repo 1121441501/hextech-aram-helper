@@ -154,19 +154,23 @@ app.get('/api/health', (_req, res) => {
 app.get('/api/overview', async (req, res) => {
   try {
     const force = req.query.refresh === '1';
-    const data = await dataService.getOverview(force);
-    const { itemsMap, spellsMap, ...publicOverview } = data;
-    res.json(publicOverview);
+    const band = String(req.query.band || 'all');
+    const data = await dataService.getOverview(force, band);
+    res.json(data);
   } catch (err) {
     console.error('[API /overview]', err);
-    res.status(502).json({ error: '拉取海克斯大乱斗数据失败', detail: err.message });
+    res.status(502).json({ error: '拉取国服海克斯大乱斗数据失败', detail: err.message });
   }
 });
 
 app.get('/api/champions/:id', async (req, res) => {
   try {
     const force = req.query.refresh === '1';
-    const detail = await dataService.getChampionDetail(req.params.id, force);
+    const band = String(req.query.band || 'all');
+    const detail = await dataService.getChampionDetail(req.params.id, force, {
+      includeSkills: true,
+      band,
+    });
     res.json(detail);
   } catch (err) {
     console.error(`[API /champions/${req.params.id}]`, err);
@@ -176,11 +180,16 @@ app.get('/api/champions/:id', async (req, res) => {
 
 app.post('/api/compare', async (req, res) => {
   try {
-    const { championId, augmentIds, round } = req.body || {};
+    const { championId, augmentIds, round, band } = req.body || {};
     if (!Array.isArray(augmentIds) || augmentIds.length === 0) {
       return res.status(400).json({ error: '请至少选择一个海克斯强化进行对比' });
     }
-    const comparison = await dataService.compareAugments({ championId, augmentIds, round });
+    const comparison = await dataService.compareAugments({
+      championId,
+      augmentIds,
+      round,
+      band,
+    });
     res.json(comparison);
   } catch (err) {
     console.error('[API /compare]', err);
@@ -188,11 +197,11 @@ app.post('/api/compare', async (req, res) => {
   }
 });
 
-app.post('/api/refresh', async (_req, res) => {
+app.post('/api/refresh', async (req, res) => {
   try {
-    const data = await dataService.getOverview(true);
-    const { itemsMap, spellsMap, ...publicOverview } = data;
-    res.json({ ok: true, patch: publicOverview.patch, updatedAt: publicOverview.updatedAt });
+    const band = String(req.body?.band || 'all');
+    const data = await dataService.getOverview(true, band);
+    res.json({ ok: true, patch: data.patch, band: data.band, updatedAt: data.updatedAt });
   } catch (err) {
     res.status(502).json({ error: '刷新数据失败', detail: err.message });
   }
@@ -238,15 +247,15 @@ app.get('/api/ocr/status', (_req, res) => {
 });
 
 app.post('/api/ocr/context', (req, res) => {
-  const { championId, round } = req.body || {};
-  ocrService.setContext({ championId, round });
+  const { championId, round, band } = req.body || {};
+  ocrService.setContext({ championId, round, band });
   res.json(ocrService.getStatus());
 });
 
 app.post('/api/ocr/start', async (req, res) => {
   try {
-    const { championId, round, intervalMs } = req.body || {};
-    const status = await ocrService.startAutoScan({ championId, round, intervalMs });
+    const { championId, round, band, intervalMs } = req.body || {};
+    const status = await ocrService.startAutoScan({ championId, round, band, intervalMs });
     res.json(status);
   } catch (err) {
     console.error('[API /ocr/start]', err);
@@ -273,9 +282,10 @@ app.post('/api/ocr/scan-once', async (req, res) => {
 
 app.post('/api/ocr/test-overlay', async (req, res) => {
   try {
-    const { championId, durationMs } = req.body || {};
+    const { championId, band, durationMs } = req.body || {};
     const result = await ocrService.showPreviewOverlay({
       championId,
+      band,
       durationMs: durationMs || 10000,
     });
     res.json({ ...result, status: ocrService.getStatus() });

@@ -12,7 +12,7 @@ import {
   Users,
 } from 'lucide-react';
 import { fetchChampionDetail } from '../api';
-import type { ChampionDetailResponse, ChampionSummary, RarityKey } from '../types';
+import type { ChampionDetailResponse, ChampionSummary, DataBand, RarityKey } from '../types';
 import {
   formatGames,
   formatLift,
@@ -27,6 +27,7 @@ import { AugmentIcon } from './AugmentIcon';
 
 interface ChampionDetailViewProps {
   championId: number;
+  band: DataBand;
   allChampions: ChampionSummary[];
   onBack: () => void;
   onSelectChampion: (id: number) => void;
@@ -39,6 +40,7 @@ type AugSort = 'score' | 'winRate' | 'lift' | 'pickRate';
 
 export function ChampionDetailView({
   championId,
+  band,
   allChampions,
   onBack,
   onSelectChampion,
@@ -59,7 +61,7 @@ export function ChampionDetailView({
     setLoading(true);
     setError('');
     setSelectedForCompare([]);
-    fetchChampionDetail(championId)
+    fetchChampionDetail(championId, false, band)
       .then((res) => {
         if (!cancelled) setDetail(res);
       })
@@ -72,7 +74,7 @@ export function ChampionDetailView({
     return () => {
       cancelled = true;
     };
-  }, [championId]);
+  }, [championId, band]);
 
   const toggleComparePick = (augId: number) => {
     setSelectedForCompare((prev) => {

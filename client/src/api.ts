@@ -1,6 +1,7 @@
 import type {
   ChampionDetailResponse,
   CompareResponse,
+  DataBand,
   LcuConfig,
   LcuStatus,
   OcrStatus,
@@ -16,16 +17,23 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
-export function fetchOverview(refresh = false): Promise<OverviewResponse> {
-  return requestJson<OverviewResponse>(`/api/overview${refresh ? '?refresh=1' : ''}`);
+export function fetchOverview(refresh = false, band: DataBand = 'all'): Promise<OverviewResponse> {
+  const params = new URLSearchParams();
+  if (refresh) params.set('refresh', '1');
+  if (band) params.set('band', band);
+  return requestJson<OverviewResponse>(`/api/overview?${params.toString()}`);
 }
 
 export function fetchChampionDetail(
   championId: number,
-  refresh = false
+  refresh = false,
+  band: DataBand = 'all'
 ): Promise<ChampionDetailResponse> {
+  const params = new URLSearchParams();
+  if (refresh) params.set('refresh', '1');
+  if (band) params.set('band', band);
   return requestJson<ChampionDetailResponse>(
-    `/api/champions/${championId}${refresh ? '?refresh=1' : ''}`
+    `/api/champions/${championId}?${params.toString()}`
   );
 }
 
@@ -33,6 +41,7 @@ export function compareAugments(payload: {
   championId: number | null;
   augmentIds: number[];
   round: number | null;
+  band?: DataBand;
 }): Promise<CompareResponse> {
   return requestJson<CompareResponse>('/api/compare', {
     method: 'POST',
@@ -53,8 +62,12 @@ export function setLcuDemo(enabled: boolean): Promise<LcuStatus> {
   });
 }
 
-export function triggerRefresh(): Promise<{ ok: boolean; patch: string; updatedAt: string }> {
-  return requestJson('/api/refresh', { method: 'POST' });
+export function triggerRefresh(band: DataBand = 'all'): Promise<{ ok: boolean; patch: string; updatedAt: string }> {
+  return requestJson('/api/refresh', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ band }),
+  });
 }
 
 export function fetchLcuConfig(): Promise<LcuConfig> {
@@ -79,6 +92,7 @@ export function fetchOcrStatus(): Promise<OcrStatus> {
 export function updateOcrContext(payload: {
   championId?: number | null;
   round?: number | null;
+  band?: DataBand;
 }): Promise<OcrStatus> {
   return requestJson<OcrStatus>('/api/ocr/context', {
     method: 'POST',
@@ -90,6 +104,7 @@ export function updateOcrContext(payload: {
 export function startOcrAuto(payload?: {
   championId?: number | null;
   round?: number | null;
+  band?: DataBand;
 }): Promise<OcrStatus> {
   return requestJson<OcrStatus>('/api/ocr/start', {
     method: 'POST',
@@ -118,14 +133,14 @@ export function scanOcrOnce(championId?: number | null): Promise<{
   });
 }
 
-export function testOcrOverlay(championId?: number | null): Promise<{
+export function testOcrOverlay(championId?: number | null, band?: DataBand): Promise<{
   ok: boolean;
   status: OcrStatus;
 }> {
   return requestJson('/api/ocr/test-overlay', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ championId, durationMs: 10000 }),
+    body: JSON.stringify({ championId, band, durationMs: 10000 }),
   });
 }
 

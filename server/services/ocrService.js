@@ -325,8 +325,9 @@ class OcrService {
 
     this.manualChampionId = null;
     this.round = null;
+    this.band = 'all';
     this.previewTimer = null;
-    this.lastShownOverlay = null; // { championId, signature, boxesById, rowY }
+    this.lastShownOverlay = null; // { championId, band, signature, boxesById, rowY }
 
     this.state = {
       autoRunning: false,
@@ -338,6 +339,7 @@ class OcrService {
       lastError: '',
       activeChampionId: null,
       round: null,
+      band: 'all',
       detectedCards: [],
       isPreview: false,
       screenW: 1920,
@@ -345,7 +347,7 @@ class OcrService {
     };
   }
 
-  setContext({ championId, round }) {
+  setContext({ championId, round, band }) {
     if (championId !== undefined) {
       this.manualChampionId = championId ? Number(championId) : null;
       if (this.manualChampionId) {
@@ -355,7 +357,12 @@ class OcrService {
     if (round !== undefined) {
       this.round = round ? Number(round) : null;
     }
+    if (band !== undefined && band) {
+      this.band = String(band);
+      dataService.getBandBundle(this.band, false).catch(() => {});
+    }
     this.state.round = this.round;
+    this.state.band = this.band;
     this.state.activeChampionId = this._resolveChampionId();
   }
 
@@ -560,7 +567,7 @@ class OcrService {
       return { detectedCards: [], skipped: true, reason: 'not_in_game', elapsedMs: 0 };
     }
 
-    const overview = await dataService.getOverview();
+    const overview = await dataService.getOverview(false, this.band);
     const screenW = ocrRes.screenW || 1920;
     const screenH = ocrRes.screenH || 1080;
     const spans = buildTextSpans(ocrRes.words || []);
@@ -603,6 +610,7 @@ class OcrService {
     if (
       this.lastShownOverlay &&
       this.lastShownOverlay.championId === champId &&
+      this.lastShownOverlay.band === this.band &&
       this.lastShownOverlay.signature === signature &&
       this.state.detectedCards.length === matched.length
     ) {
@@ -621,6 +629,7 @@ class OcrService {
       championId: champId,
       augmentIds: matched.map((m) => m.augmentId),
       round: this.round,
+      band: this.band,
     });
 
     const cmpById = new Map((comparison.items || []).map((it) => [it.id, it]));
@@ -659,6 +668,7 @@ class OcrService {
 
     this.lastShownOverlay = {
       championId: champId,
+      band: this.band,
       signature,
       boxesById: nextBoxesById,
       rowY: cards.length > 0 ? Math.min(...cards.map((c) => c.box.y)) : lockedRowY,
@@ -702,16 +712,15 @@ class OcrService {
     return await this._processOcrResult(ocrRes, { minCards, championIdOverride: championId });
   }
 
-  async startAutoScan({ championId, round, intervalMs } = {}) {
-    if (championId !== undefined || round !== undefined) {
-      this.setContext({ championId, round });
+  async startAutoScan({ championId, round, band, intervalMs } = {}) {
+    if (championId !== undefined || round !== undefined || band !== undefined) {
+      this.setContext({ championId, round, band });
     }
     if (intervalMs && Number(intervalMs) >= 250) {
       this.autoIntervalMs = Number(intervalMs);
     }
 
-    // Pre-warm active champion augment stats immediately when starting OCR
-    dataService.prefetchChampion(this._resolveChampionId());
+    dataService.getBandBundle(this.band, false).catch(() => {});
     this.ensureOverlayRunning();
     await this._ensureWorker();
 
@@ -762,10 +771,14 @@ class OcrService {
     return this.getStatus();
   }
 
-  async showPreviewOverlay({ championId, durationMs = 10000 } = {}) {
+  async showPreviewOverlay({ championId, band, durationMs = 10000 } = {}) {
     this.ensureOverlayRunning();
     const champId = championId || this._resolveChampionId();
-    const detail = await dataService.getChampionDetail(champId);
+    const useBand = band || this.band;
+    const detail = await dataService.getChampionDetail(champId, false, {
+      includeSkills: false,
+      band: useBand,
+    });
 
     const pris = detail.byRarity.kPrismatic || [];
     const traps = detail.trapAugments || [];
@@ -778,6 +791,7 @@ class OcrService {
       championId: champId,
       augmentIds: augIds,
       round: this.round,
+      band: useBand,
     });
 
     const anchors = [
