@@ -80,12 +80,35 @@ $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
 
 function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$offsetY, [int]$screenW, [int]$screenH) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
+
+  # Keep 1080p crops native 1:1; fast-downscale 2K/4K crops to 1600px wide (~5x faster WinRT OCR)
+  $workBmp = $bmp
+  $ownsWorkBmp = $false
+  $invScale = 1.0
+  $maxOcrWidth = 1760
+  if ($bmp.Width -gt $maxOcrWidth) {
+    $targetW = 1600
+    $downScale = [double]$targetW / [double]$bmp.Width
+    $invScale = 1.0 / $downScale
+    $newW = $targetW
+    $newH = [int][math]::Max(1, [math]::Round($bmp.Height * $downScale))
+    $scaled = New-Object System.Drawing.Bitmap($newW, $newH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+    $sg = [System.Drawing.Graphics]::FromImage($scaled)
+    $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
+    $sg.DrawImage($bmp, 0, 0, $newW, $newH)
+    $sg.Dispose()
+    $workBmp = $scaled
+    $ownsWorkBmp = $true
+  }
+
+  # Use uncompressed BMP instead of PNG to avoid expensive zlib compression on every frame
   $ms = New-Object System.IO.MemoryStream
   try {
-    $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png)
+    $workBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
     $bytes = $ms.ToArray()
   } finally {
     $ms.Dispose()
+    if ($ownsWorkBmp) { $workBmp.Dispose() }
   }
 
   $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
@@ -107,10 +130,10 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
       $r = $w.BoundingRect
       [void]$wordsList.Add(@{
         t = $w.Text
-        x = [int]([math]::Round($r.X) + $offsetX)
-        y = [int]([math]::Round($r.Y) + $offsetY)
-        w = [int][math]::Round($r.Width)
-        h = [int][math]::Round($r.Height)
+        x = [int]([math]::Round($r.X * $invScale) + $offsetX)
+        y = [int]([math]::Round($r.Y * $invScale) + $offsetY)
+        w = [int][math]::Round($r.Width * $invScale)
+        h = [int][math]::Round($r.Height * $invScale)
       })
     }
   }

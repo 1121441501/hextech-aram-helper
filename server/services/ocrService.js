@@ -318,7 +318,7 @@ class OcrService {
     this.overlayRunning = false;
 
     this.autoRunning = false;
-    this.autoIntervalMs = 1100;
+    this.autoIntervalMs = 450;
     this.pollTimer = null;
     this.isScanning = false;
     this.emptyStreak = 0;
@@ -348,6 +348,9 @@ class OcrService {
   setContext({ championId, round }) {
     if (championId !== undefined) {
       this.manualChampionId = championId ? Number(championId) : null;
+      if (this.manualChampionId) {
+        dataService.prefetchChampion(this.manualChampionId);
+      }
     }
     if (round !== undefined) {
       this.round = round ? Number(round) : null;
@@ -622,6 +625,7 @@ class OcrService {
 
     const cmpById = new Map((comparison.items || []).map((it) => [it.id, it]));
     const nextBoxesById = new Map();
+    const rowSnapTol = Math.max(48, Math.round(screenH * 0.055));
     const cards = matched
       .map((m) => {
         const cmp = cmpById.get(m.augmentId);
@@ -631,7 +635,7 @@ class OcrService {
           ? prevBox
           : {
               ...m.box,
-              y: Math.abs(m.box.y - lockedRowY) <= 60 ? lockedRowY : m.box.y,
+              y: Math.abs(m.box.y - lockedRowY) <= rowSnapTol ? lockedRowY : m.box.y,
             };
         nextBoxesById.set(cmp.id, stableBox);
         return {
@@ -667,6 +671,8 @@ class OcrService {
         cmd: 'show',
         championName: comparison.champion?.name || '',
         championWinRate: comparison.champion?.winRate || 0,
+        screenW,
+        screenH,
         isPreview: false,
         cards,
       });
@@ -700,10 +706,12 @@ class OcrService {
     if (championId !== undefined || round !== undefined) {
       this.setContext({ championId, round });
     }
-    if (intervalMs && Number(intervalMs) >= 500) {
+    if (intervalMs && Number(intervalMs) >= 250) {
       this.autoIntervalMs = Number(intervalMs);
     }
 
+    // Pre-warm active champion augment stats immediately when starting OCR
+    dataService.prefetchChampion(this._resolveChampionId());
     this.ensureOverlayRunning();
     await this._ensureWorker();
 

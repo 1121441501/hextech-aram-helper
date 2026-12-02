@@ -166,6 +166,19 @@ def start_hotkey_listener():
     t.start()
 
 
+def get_primary_screen_size(root):
+    """Return physical primary monitor (width, height) consistent with .NET PrimaryScreen.Bounds."""
+    try:
+        user32 = ctypes.windll.user32
+        sw = int(user32.GetSystemMetrics(0))
+        sh = int(user32.GetSystemMetrics(1))
+        if sw > 0 and sh > 0:
+            return sw, sh
+    except Exception:
+        pass
+    return root.winfo_screenwidth(), root.winfo_screenheight()
+
+
 class HextechOverlay:
     def __init__(self):
         self.cmd_queue = queue.Queue()
@@ -181,8 +194,7 @@ class HextechOverlay:
         self.root.attributes("-transparentcolor", TRANSPARENT_COLOR)
         self.root.configure(bg=TRANSPARENT_COLOR)
 
-        self.screen_w = self.root.winfo_screenwidth()
-        self.screen_h = self.root.winfo_screenheight()
+        self.screen_w, self.screen_h = get_primary_screen_size(self.root)
         self.root.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
 
         self.canvas = tk.Canvas(
@@ -307,17 +319,20 @@ class HextechOverlay:
         champ_name = payload.get("championName") or ""
         card_ids_key = tuple(c.get("id") for c in cards)
 
-        # Refresh screen size in case resolution changed
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
+        # Sync physical screen size (supports 1080p, 2K 1440p, 4K 2160p, 16:10, and 21:9 ultrawide)
+        sw, sh = get_primary_screen_size(self.root)
+        payload_sw = payload.get("screenW")
+        payload_sh = payload.get("screenH")
+        if payload_sw and payload_sh and int(payload_sw) > 0 and int(payload_sh) > 0:
+            sw, sh = int(payload_sw), int(payload_sh)
         if sw != self.screen_w or sh != self.screen_h:
             self.screen_w, self.screen_h = sw, sh
             self.root.geometry(f"{sw}x{sh}+0+0")
             self.canvas.configure(width=sw, height=sh)
             self.last_render_key = None
 
-        # Scale layout cleanly with physical resolution (1080p=1.0, 1440p=1.33, 4K=1.65)
-        scale = max(1.0, min(1.75, sh / 1080.0))
+        # Aspect-safe resolution scaling: 1080p=1.00, 2K(1440p)=1.33, 4K(2160p)=1.80
+        scale = max(0.85, min(1.80, min(sw / 1920.0, sh / 1080.0)))
         def px(val):
             return int(round(val * scale))
 
@@ -343,9 +358,13 @@ class HextechOverlay:
             raw_anchors.append((anchor_cx, anchor_y, card))
 
         uniform_anchor_y = min(a[1] for a in raw_anchors)
-        row_y1 = int(uniform_anchor_y - badge_h - px(24))
-        if row_y1 < px(56):
-            row_y1 = int(uniform_anchor_y + px(48))
+        row_y1 = int(uniform_anchor_y - badge_h - px(22))
+        if row_y1 < px(20):
+            # Only flip below title if there truly isn't enough room above even without banner
+            if uniform_anchor_y < badge_h + px(24):
+                row_y1 = int(uniform_anchor_y + px(48))
+            else:
+                row_y1 = px(20)
         row_y1 = max(margin, min(sh - badge_h - margin, row_y1))
 
         placements = []
@@ -361,12 +380,15 @@ class HextechOverlay:
             if placements[i][0] < prev_x + badge_w + gap_x:
                 placements[i][0] = min(sw - badge_w - margin, prev_x + badge_w + gap_x)
 
-        # Quantize positions to 12px grid for stability check so tiny OCR pixel jitter won't trigger redraw
+        # Quantize positions proportional to resolution so tiny OCR pixel jitter won't trigger redraw
+        grid = max(10, px(12))
         render_key = (
             is_preview,
             champ_name,
             card_ids_key,
-            tuple((p[0] // 12, p[1] // 12) for p in placements),
+            sw,
+            sh,
+            tuple((p[0] // grid, p[1] // grid) for p in placements),
         )
         if self.last_render_key == render_key and self.active_payload is not None:
             if (is_preview or is_game_foreground()) and not self.is_visible:
@@ -378,7 +400,7 @@ class HextechOverlay:
         self.is_preview = is_preview
         self.canvas.delete("all")
 
-        # Negative Tk font sizes specify exact pixels (immune to Windows DPI double-scaling)
+        # Negative Tk font sizes specify exact pixels (immune to Windows DPI double-scaling across 1080p/2K/4K)
         font_banner = ("Microsoft YaHei UI", -px(14), "bold")
         font_best_tag = ("Microsoft YaHei UI", -px(13), "bold")
         font_rank = ("Microsoft YaHei UI", -px(12), "bold")
@@ -387,6 +409,8 @@ class HextechOverlay:
         font_wr = ("Segoe UI", -px(30), "bold")
         font_lift = ("Microsoft YaHei UI", -px(13), "bold")
         font_sub = ("Microsoft YaHei UI", -px(12))
+
+        border_w = max(2, px(2))
 
         # Top banner sized to fit its text cleanly
         banner_text = (
@@ -431,7 +455,7 @@ class HextechOverlay:
                     r=px(15), fill="", outline="#0AC8B9", width=max(2, px(3))
                 )
                 self._draw_rounded_rect(
-                    x1, y1, x2, y2, r=px(12), fill="#0A1E29", outline="#F5C518", width=2
+                    x1, y1, x2, y2, r=px(12), fill="#0A1E29", outline="#F5C518", width=border_w
                 )
                 self._draw_rounded_rect(
                     x1 + px(12), y1 - px(14), x2 - px(12), y1 + px(14),
@@ -446,7 +470,7 @@ class HextechOverlay:
                 )
             elif is_trap:
                 self._draw_rounded_rect(
-                    x1, y1, x2, y2, r=px(12), fill="#1E0C12", outline="#F87171", width=2
+                    x1, y1, x2, y2, r=px(12), fill="#1E0C12", outline="#F87171", width=border_w
                 )
                 self.canvas.create_text(
                     x1 + px(14),
@@ -458,7 +482,7 @@ class HextechOverlay:
                 )
             else:
                 self._draw_rounded_rect(
-                    x1, y1, x2, y2, r=px(12), fill="#0B1220", outline="#64748B", width=2
+                    x1, y1, x2, y2, r=px(12), fill="#0B1220", outline="#64748B", width=border_w
                 )
                 self.canvas.create_text(
                     x1 + px(14),

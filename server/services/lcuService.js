@@ -243,6 +243,8 @@ class LcuService {
       enabled: true,
     };
     this.championResolver = null; // optional fn(name) => championId
+    this.onChampionDetected = null; // optional fn(championId) for background prefetch
+    this.lastPrefetchedChampId = null;
     this.state = {
       connected: false,
       demoMode: false,
@@ -265,6 +267,22 @@ class LcuService {
 
   setChampionResolver(fn) {
     this.championResolver = fn;
+  }
+
+  setOnChampionDetected(fn) {
+    this.onChampionDetected = fn;
+  }
+
+  _notifyChampionDetected(champId) {
+    if (!champId || champId === this.lastPrefetchedChampId) return;
+    this.lastPrefetchedChampId = champId;
+    if (this.onChampionDetected) {
+      try {
+        this.onChampionDetected(champId);
+      } catch {
+        // ignore prefetch callback errors
+      }
+    }
   }
 
   async _loadConfig() {
@@ -572,16 +590,18 @@ class LcuService {
         // Even if LCU isn't connected, try Riot Live Client Data API (port 2999) in case user is already in-game!
         const liveInGame = await this._probeLiveClientInGame();
         if (liveInGame) {
+          const detectedId = liveInGame.championId || this.state.myChampionId;
           this.state = {
             ...this.state,
             connected: true,
             connectionSource: 'liveclient',
             phase: 'InProgress',
             phaseLabel: '对局进行中（实时接口）',
-            myChampionId: liveInGame.championId || this.state.myChampionId,
+            myChampionId: detectedId,
             inGameChampionName: liveInGame.champName,
             lastUpdated: new Date().toISOString(),
           };
+          this._notifyChampionDetected(detectedId);
           return;
         }
 
@@ -674,6 +694,7 @@ class LcuService {
         inGameChampionName,
         lastUpdated: new Date().toISOString(),
       };
+      this._notifyChampionDetected(myChampionId);
     } catch {
       this.credentials = null;
       this.state = {

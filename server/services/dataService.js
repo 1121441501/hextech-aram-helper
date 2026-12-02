@@ -284,7 +284,8 @@ class DataService {
     this.overviewCache = null;
     this.overviewFetchedAt = 0;
     this.overviewPromise = null;
-    this.detailCache = new Map(); // champId -> { data, fetchedAt }
+    this.detailCache = new Map(); // champId -> { data, fetchedAt, hasSkills }
+    this.detailInflight = new Map(); // cacheKey -> Promise
     this.ddItemsCache = null;
     this.ddSpellsCache = null;
   }
@@ -580,11 +581,22 @@ class DataService {
     return overview;
   }
 
-  async getChampionDetail(champId, forceRefresh = false) {
+  prefetchChampion(champId) {
+    if (!champId) return;
+    // Warm up champion augment stats in background (no OP.GG skills blocking!)
+    this.getChampionDetail(champId, false, { includeSkills: false }).catch(() => {});
+  }
+
+  async getChampionDetail(champId, forceRefresh = false, { includeSkills = true } = {}) {
     const idStr = String(champId);
     const now = Date.now();
     const mem = this.detailCache.get(idStr);
-    if (!forceRefresh && mem && now - mem.fetchedAt < DETAIL_TTL_MS) {
+    if (
+      !forceRefresh &&
+      mem &&
+      now - mem.fetchedAt < DETAIL_TTL_MS &&
+      (!includeSkills || mem.hasSkills)
+    ) {
       return mem.data;
     }
 
@@ -592,11 +604,32 @@ class DataService {
     if (!forceRefresh) {
       const disk = await readCacheFile(cacheFile, DETAIL_TTL_MS);
       if (disk && disk.fresh) {
-        this.detailCache.set(idStr, { data: disk.data, fetchedAt: disk.mtime });
-        return disk.data;
+        const diskHasSkills = Array.isArray(disk.data?.skillMasteries) && disk.data.skillMasteries.length > 0;
+        if (!includeSkills || diskHasSkills) {
+          this.detailCache.set(idStr, {
+            data: disk.data,
+            fetchedAt: disk.mtime,
+            hasSkills: diskHasSkills,
+          });
+          return disk.data;
+        }
       }
     }
 
+    const inflightKey = `${idStr}:${includeSkills ? 'full' : 'fast'}`;
+    if (!forceRefresh && this.detailInflight.has(inflightKey)) {
+      return this.detailInflight.get(inflightKey);
+    }
+
+    const task = this._fetchChampionDetailInternal(idStr, cacheFile, { includeSkills })
+      .finally(() => {
+        this.detailInflight.delete(inflightKey);
+      });
+    this.detailInflight.set(inflightKey, task);
+    return task;
+  }
+
+  async _fetchChampionDetailInternal(idStr, cacheFile, { includeSkills = true } = {}) {
     const overview = await this.getOverview();
     const champ = overview.champions.find((c) => String(c.id) === idStr);
     if (!champ) {
@@ -605,9 +638,13 @@ class DataService {
 
     const augById = new Map(overview.augments.map((a) => [String(a.id), a]));
 
+    // If fast augment-only mode (used by OCR overlay & /api/compare), NEVER wait on OP.GG!
+    // Even in full detail mode, cap OP.GG timeout to 3000ms so slow CN routes don't hang.
     const [rawDetail, opggAram] = await Promise.all([
-      fetchJson(`${ARAMMETA_BASE}/api/champions/${idStr}.json`, 15000),
-      fetchJson(`https://lol-api-champion.op.gg/api/global/champions/aram/${idStr}/none`, 8000).catch(() => null),
+      fetchJson(`${ARAMMETA_BASE}/api/champions/${idStr}.json`, 12000),
+      includeSkills
+        ? fetchJson(`https://lol-api-champion.op.gg/api/global/champions/aram/${idStr}/none`, 3000).catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     // Merge all champion-specific augment stats (top + bot + poolAugments)
@@ -794,6 +831,12 @@ class DataService {
       order: sm.builds?.[0]?.order || [],
     }));
 
+    const existingMem = this.detailCache.get(idStr);
+    const hasSkills = includeSkills && skillMasteries.length > 0;
+    const finalSkills = hasSkills
+      ? skillMasteries
+      : existingMem?.data?.skillMasteries || skillMasteries;
+
     const detail = {
       champion: champ,
       patch: overview.patch,
@@ -808,18 +851,25 @@ class DataService {
       singleItems,
       boots,
       summonerSpells,
-      skillMasteries,
+      skillMasteries: finalSkills,
       synergies: champ.synergies || [],
     };
 
-    this.detailCache.set(idStr, { data: detail, fetchedAt: Date.now() });
+    this.detailCache.set(idStr, {
+      data: detail,
+      fetchedAt: Date.now(),
+      hasSkills: finalSkills.length > 0,
+    });
     await writeCacheFile(cacheFile, detail);
     return detail;
   }
 
   async compareAugments({ championId, augmentIds, round }) {
     const overview = await this.getOverview();
-    const detail = championId ? await this.getChampionDetail(championId) : null;
+    // Fast path: skip OP.GG skills request so in-game OCR overlay never blocks on OP.GG!
+    const detail = championId
+      ? await this.getChampionDetail(championId, false, { includeSkills: false }).catch(() => null)
+      : null;
     const champAugById = new Map((detail?.allAugments || []).map((a) => [String(a.id), a]));
     const globalAugById = new Map(overview.augments.map((a) => [String(a.id), a]));
 

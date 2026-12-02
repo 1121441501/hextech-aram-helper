@@ -44,6 +44,11 @@ lcuService.setChampionResolver((name) => {
   return match ? match.id : null;
 });
 
+// Pre-warm champion augment stats as soon as LCU detects your champion (0ms wait in-game!)
+lcuService.setOnChampionDetected((champId) => {
+  dataService.prefetchChampion(champId);
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, time: new Date().toISOString() });
 });
