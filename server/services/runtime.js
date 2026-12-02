@@ -66,6 +66,8 @@ function createRuntimePaths() {
       ocrWorkerScript: path.join(serverDir, 'services', 'ocrWorker.ps1'),
       overlayCommand: 'python',
       overlayArgs: ['-u', path.join(projectRoot, 'overlay', 'overlay.py')],
+      desktopCommand: 'python',
+      desktopArgs: ['-u', path.join(projectRoot, 'desktop', 'desktop_app.py')],
     };
   }
 
@@ -80,6 +82,8 @@ function createRuntimePaths() {
     ocrWorkerScript: path.join(runtimeDir, 'ocrWorker.ps1'),
     overlayCommand: path.join(runtimeDir, 'overlay.exe'),
     overlayArgs: [],
+    desktopCommand: path.join(runtimeDir, 'desktop.exe'),
+    desktopArgs: [],
   };
 }
 

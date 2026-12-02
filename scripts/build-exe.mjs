@@ -10,6 +10,7 @@ const BUILD_DIR = path.join(ROOT, 'build-exe');
 const RELEASE_DIR = path.join(ROOT, 'release');
 const CLIENT_DIST = path.join(ROOT, 'client', 'dist');
 const OVERLAY_EXE = path.join(BUILD_DIR, 'overlay.exe');
+const DESKTOP_EXE = path.join(BUILD_DIR, 'desktop.exe');
 const OCR_WORKER = path.join(ROOT, 'server', 'services', 'ocrWorker.ps1');
 
 function run(cmd, args, opts = {}) {
@@ -88,6 +89,46 @@ if (!fs.existsSync(OVERLAY_EXE)) {
   ]);
 }
 
+// 2b. Build standalone native desktop window + system tray exe (WebView2 + pystray)
+if (!fs.existsSync(DESKTOP_EXE)) {
+  console.log('=== Step 2b: Building standalone desktop.exe (WebView2 + Tray) ===');
+  const pyiDesktopWork = path.join(BUILD_DIR, 'pyi-desktop-work');
+  fs.mkdirSync(pyiDesktopWork, { recursive: true });
+  run('python', [
+    '-m',
+    'PyInstaller',
+    '--onefile',
+    '--noconsole',
+    '--noupx',
+    '--clean',
+    '--name',
+    'desktop',
+    '--distpath',
+    BUILD_DIR,
+    '--workpath',
+    pyiDesktopWork,
+    '--specpath',
+    pyiDesktopWork,
+    '--collect-all',
+    'webview',
+    '--hidden-import',
+    'pystray._win32',
+    '--exclude-module',
+    'numpy',
+    '--exclude-module',
+    'pandas',
+    '--exclude-module',
+    'matplotlib',
+    '--exclude-module',
+    'scipy',
+    '--exclude-module',
+    'PyQt5',
+    '--exclude-module',
+    'PySide6',
+    path.join('desktop', 'desktop_app.py'),
+  ]);
+}
+
 // 3. Bundle backend into single CJS file with esbuild JS API
 console.log('=== Step 3: Bundling backend with esbuild ===');
 const esbuildModuleUrl = new URL('../client/node_modules/esbuild/lib/main.js', import.meta.url);
@@ -120,6 +161,7 @@ function registerAsset(assetKey, relPath, filePath) {
 
 registerAsset('ocrWorker.ps1', 'ocrWorker.ps1', OCR_WORKER);
 registerAsset('overlay.exe', 'overlay.exe', OVERLAY_EXE);
+registerAsset('desktop.exe', 'desktop.exe', DESKTOP_EXE);
 
 for (const f of walkFiles(CLIENT_DIST)) {
   registerAsset(`client/${f.relPath}`, `client/${f.relPath}`, f.fullPath);

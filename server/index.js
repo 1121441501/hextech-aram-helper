@@ -3,12 +3,23 @@ import cors from 'cors';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import { dataService } from './services/dataService.js';
 import { lcuService } from './services/lcuService.js';
 import { ocrService } from './services/ocrService.js';
 import { runtime } from './services/runtime.js';
 
 const PORT = Number(process.env.PORT || 3721);
+const CLI_ARGS = new Set(process.argv.slice(2));
+const START_IN_TRAY = CLI_ARGS.has('--tray') || process.env.START_IN_TRAY === '1';
+const DISABLE_DESKTOP =
+  CLI_ARGS.has('--no-desktop') ||
+  process.env.NO_DESKTOP === '1' ||
+  process.env.USE_BROWSER === '1';
+
+let desktopProc = null;
+let desktopReady = false;
+let shuttingDown = false;
 
 function openBrowser(url) {
   if (process.platform !== 'win32' || process.env.NO_OPEN_BROWSER === '1') return;
@@ -21,6 +32,93 @@ function openBrowser(url) {
     child.unref();
   } catch {
     // ignore browser launch failure
+  }
+}
+
+function sendToDesktop(payload) {
+  if (!desktopProc || !desktopProc.stdin || !desktopProc.stdin.writable) return false;
+  try {
+    desktopProc.stdin.write(`${JSON.stringify(payload)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function launchDesktopShell(url) {
+  if (process.platform !== 'win32' || DISABLE_DESKTOP) return;
+  if (desktopProc) {
+    sendToDesktop({ cmd: 'show' });
+    return;
+  }
+
+  const args = [...runtime.desktopArgs, '--url', url];
+  if (START_IN_TRAY) args.push('--tray');
+
+  try {
+    const proc = spawn(runtime.desktopCommand, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONUTF8: '1',
+        PYTHONIOENCODING: 'utf-8',
+      },
+    });
+    desktopProc = proc;
+    desktopReady = false;
+
+    const rl = readline.createInterface({ input: proc.stdout });
+    rl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      try {
+        const evt = JSON.parse(trimmed);
+        if (evt.ready) {
+          desktopReady = true;
+          console.log('[Desktop] 原生桌面窗口与系统托盘已就绪');
+        } else if (evt.event === 'quit') {
+          gracefulShutdown();
+        }
+      } catch {
+        // ignore non-JSON output
+      }
+    });
+
+    let stderrBuf = '';
+    proc.stderr.on('data', (chunk) => {
+      const text = chunk.toString().trim();
+      if (text) {
+        stderrBuf += text + '\n';
+        console.warn('[Desktop stderr]', text);
+      }
+    });
+
+    proc.on('error', (err) => {
+      console.warn('[Desktop] 无法启动原生桌面窗口，已回退至浏览器模式:', err.message);
+      desktopProc = null;
+      openBrowser(url);
+    });
+
+    proc.on('exit', (code) => {
+      const wasReady = desktopReady;
+      desktopProc = null;
+      desktopReady = false;
+      if (shuttingDown) return;
+      if (!wasReady && code !== 0) {
+        console.warn(
+          `[Desktop] 原生桌面窗口未能启动 (code=${code})，若为源码运行请先执行: pip install -r requirements.txt`
+        );
+        if (stderrBuf) console.warn(stderrBuf.trim());
+        openBrowser(url);
+      } else {
+        // User cleanly exited from tray menu
+        gracefulShutdown();
+      }
+    });
+  } catch (err) {
+    console.warn('[Desktop] 启动异常，已回退至浏览器模式:', err.message);
+    openBrowser(url);
   }
 }
 
@@ -192,12 +290,27 @@ app.post('/api/ocr/clear', (_req, res) => {
   res.json(status);
 });
 
+// --- Desktop Window & System Tray Lifecycle ---
+app.post('/api/app/show', (_req, res) => {
+  const sent = sendToDesktop({ cmd: 'show' });
+  if (!sent && !DISABLE_DESKTOP) {
+    launchDesktopShell(`http://127.0.0.1:${PORT}`);
+  }
+  res.json({ ok: true, desktopActive: Boolean(desktopProc) });
+});
+
+app.post('/api/app/quit', (_req, res) => {
+  res.json({ ok: true });
+  setTimeout(() => gracefulShutdown(), 80);
+});
+
 // Serve built frontend in production / single-command / EXE mode
 const distDir = runtime.clientDistDir;
 if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
+  app.use(express.static(distDir, { dotfiles: 'allow' }));
+  app.get('/favicon.ico', (_req, res) => res.status(204).end());
   app.get('/{*splat}', (_req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'));
+    res.sendFile(path.join(distDir, 'index.html'), { dotfiles: 'allow' });
   });
 }
 
@@ -218,19 +331,31 @@ const server = app.listen(PORT, '127.0.0.1', () => {
   console.log(`  海克斯大乱斗助手已启动: ${url}`);
   if (runtime.isSea) {
     console.log(`  数据与缓存目录: ${runtime.dataDir}`);
-    console.log(`  游玩期间请保持本窗口运行，关闭窗口即可退出助手`);
+  }
+  if (!DISABLE_DESKTOP) {
+    console.log(`  运行模式: 原生独立桌面窗口 + 右下角系统托盘`);
   }
   console.log(`==================================================`);
-  if (runtime.isSea) {
+  if (!DISABLE_DESKTOP) {
+    launchDesktopShell(url);
+  } else if (runtime.isSea) {
     openBrowser(url);
   }
 });
 
-server.on('error', (err) => {
+server.on('error', async (err) => {
   if (err && err.code === 'EADDRINUSE') {
-    console.log(`海克斯大乱斗助手已在运行中（${url}），正在为你打开页面...`);
-    openBrowser(url);
-    setTimeout(() => process.exit(0), 1500);
+    console.log(`海克斯大乱斗助手已在运行中（${url}），正在唤醒主窗口...`);
+    try {
+      const r = await fetch(`${url}/api/app/show`, { method: 'POST' });
+      const data = await r.json().catch(() => ({}));
+      if (!data.desktopActive) {
+        openBrowser(url);
+      }
+    } catch {
+      openBrowser(url);
+    }
+    setTimeout(() => process.exit(0), 600);
     return;
   }
   console.error('[Server error]', err);
@@ -238,8 +363,19 @@ server.on('error', (err) => {
 });
 
 function gracefulShutdown() {
+  if (shuttingDown) return;
+  shuttingDown = true;
   lcuService.stopPolling();
   ocrService.stopAutoScan(true);
+  if (desktopProc) {
+    sendToDesktop({ cmd: 'quit' });
+    try {
+      desktopProc.kill();
+    } catch {
+      // ignore
+    }
+    desktopProc = null;
+  }
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1000).unref();
 }

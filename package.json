@@ -6,11 +6,12 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -n API,WEB -c cyan,yellow \"npm run dev:server\" \"npm run dev:client\"",
-    "dev:server": "node server/index.js",
+    "dev:server": "node server/index.js --no-desktop",
     "dev:client": "npm --prefix client run dev",
     "build": "npm --prefix client run build",
     "build:exe": "node scripts/build-exe.mjs",
-    "start": "node server/index.js"
+    "start": "node server/index.js",
+    "start:tray": "node server/index.js --tray"
   },
   "dependencies": {
     "cors": "^2.8.5",

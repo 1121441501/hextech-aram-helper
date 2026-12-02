@@ -96,9 +96,13 @@ hextech-aram-helper/
 │       └── runtime.js          # 源码运行与单文件 EXE 运行时路径适配
 ├── overlay/
 │   └── overlay.py              # 无侵入透明穿透置顶悬浮窗（纯 Python 标准库）
+├── desktop/
+│   └── desktop_app.py          # 原生独立桌面窗口（WebView2）+ 系统托盘常驻程序
 ├── scripts/
 │   └── build-exe.mjs           # Node.js SEA + PyInstaller 单文件 EXE 打包脚本
-└── start.bat                   # Windows 一键启动脚本
+├── requirements.txt            # 桌面端 Python 依赖（pywebview / pystray / pillow）
+├── start.bat                   # Windows 一键启动（独立桌面窗口 + 系统托盘）
+└── start-tray.bat              # Windows 静默启动（直接常驻右下角托盘）
 ```
 
 ---
@@ -107,9 +111,9 @@ hextech-aram-helper/
 
 ### 运行环境要求
 
-- **操作系统**：Windows 10（2004 / Build 19041+）或 Windows 11（需已安装简体中文语言包以启用系统 OCR）
+- **操作系统**：Windows 10（2004 / Build 19041+）或 Windows 11（内置 WebView2 运行时与简体中文 OCR）
 - **Node.js**：`20.x` 或以上（推荐 `22+` / `24+`）
-- **Python**：`3.10` 或以上（悬浮窗仅依赖标准库 `tkinter` / `ctypes`，**无需 `pip install` 第三方包**）
+- **Python**：`3.10` 或以上（悬浮窗纯标准库；原生独立桌面窗口 + 托盘需安装 `requirements.txt`）
 
 ### 方式一：源码安装与运行
 
@@ -118,18 +122,19 @@ hextech-aram-helper/
 git clone https://github.com/1121441501/hextech-aram-helper.git
 cd hextech-aram-helper
 
-# 2. 安装前后端依赖并编译前端
+# 2. 安装依赖并编译前端
 npm install
 npm --prefix client install
+pip install -r requirements.txt
 npm run build
 
-# 3. 启动服务（或直接双击根目录 start.bat）
+# 3. 启动（独立桌面窗口 + 系统托盘，不依赖浏览器）
 npm start
+# 或双击根目录 start.bat；如需直接静默启动到右下角托盘，双击 start-tray.bat 或运行 npm run start:tray
 ```
 
-启动后在浏览器访问：`http://127.0.0.1:3721`
-
-开发调试模式（同时启动后端与 Vite 前端热更新）：
+- **托盘常驻体验**：点击主窗口右上角 `✕` 会自动最小化到右下角系统托盘继续运行 LCU 与 OCR 悬浮窗；左键点击托盘图标恢复主窗口，右键托盘可开关 OCR、立即扫一次、预览悬浮窗或彻底退出。
+- **开发调试模式**（使用浏览器 + Vite 前端热更新）：
 
 ```powershell
 npm run dev
@@ -137,14 +142,14 @@ npm run dev
 
 ### 方式二：打包 Windows 单文件独立可执行程序（EXE）
 
-如需在未安装 Node.js / Python 的电脑上免环境运行，可使用内置打包脚本（构建机需额外安装 `pyinstaller`）：
+如需在未安装 Node.js / Python 的电脑上免环境运行，可使用内置打包脚本（构建机需额外安装 `pyinstaller` 与 `requirements.txt`）：
 
 ```powershell
-pip install pyinstaller
+pip install -r requirements.txt pyinstaller
 npm run build:exe
 ```
 
-构建完成后将在 `release/海克斯大乱斗助手.exe` 生成单文件可执行程序，双击即可启动。
+构建完成后将在 `release/海克斯大乱斗助手.exe` 生成单文件可执行程序（内嵌原生 WebView2 桌面窗 + 系统托盘 + 透明悬浮窗），双击即可独立运行，无需浏览器。
 
 ---
 
