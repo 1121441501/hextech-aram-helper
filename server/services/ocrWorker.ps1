@@ -162,11 +162,12 @@ while ($true) {
       $screenW = $bounds.Width
       $screenH = $bounds.Height
 
-      # Crop central region where LoL Hextech Augment cards appear (faster & avoids chat/minimap noise)
-      $cropX = [int]([math]::Floor($screenW * 0.04))
-      $cropY = [int]([math]::Floor($screenH * 0.12))
-      $cropW = [int]([math]::Floor($screenW * 0.92))
-      $cropH = [int]([math]::Floor($screenH * 0.72))
+      # Crop strictly to the central card-title band where LoL Hextech Augment cards appear
+      # Avoids bottom-left chat box (x < 34%, y > 52%), bottom HUD, and minimap
+      $cropX = [int]([math]::Floor($screenW * 0.12))
+      $cropY = [int]([math]::Floor($screenH * 0.16))
+      $cropW = [int]([math]::Floor($screenW * 0.76))
+      $cropH = [int]([math]::Floor($screenH * 0.52))
 
       $bmp = New-Object System.Drawing.Bitmap($cropW, $cropH)
       try {

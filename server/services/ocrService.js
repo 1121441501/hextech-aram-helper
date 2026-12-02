@@ -139,10 +139,89 @@ function sliceSpanBox(span, startIdx, length) {
   return { x: minX, y: minY, w: Math.max(20, maxX - minX), h: Math.max(16, maxY - minY) };
 }
 
+const CHAT_LINE_PATTERN =
+  /(\d{1,2}\s*[:：]\s*\d{2}|\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）|所有人|队伍|标记了|选择了|正在路上|请求协助|信号|敌方不见|准备就绪|冷却中|存活|阵亡)/;
+
+function isChatZoneBox(box, screenW, screenH) {
+  if (!box || !screenW || !screenH) return false;
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  // Standard LoL chat area sits at bottom-left; also exclude extreme edges & bottom HUD
+  if (cx < screenW * 0.34 && cy > screenH * 0.52) return true;
+  if (cy < screenH * 0.14 || cy > screenH * 0.70) return true;
+  if (cx < screenW * 0.10 || cx > screenW * 0.90) return true;
+  return false;
+}
+
+function isLikelyChatOrSentence(rawText) {
+  if (!rawText) return true;
+  if (CHAT_LINE_PATTERN.test(rawText)) return true;
+  // Long chat ping lines like "召唤师A - 沃格勒特的巫师帽" (short official names like "纯粹主义者 - 术师" are <= 12 chars)
+  if (rawText.length > 13 && /\s[-—]\s/.test(rawText)) return true;
+  return false;
+}
+
 /**
- * Match OCR spans against all 238 official Chinese augment names.
+ * Given candidate augment matches, select a valid horizontal row of 2-3 augment cards.
+ * Real ARAM: Mayhem cards are placed side-by-side at the same vertical band with wide X spacing.
+ * Stacked chat pings (same X, different Y) or inline chat mentions (too close in X) are rejected.
  */
-function matchAugmentsInSpans(spans, augments) {
+function selectHorizontalCardRow(allMatches, { screenW = 1920, screenH = 1080, minCards = 2 } = {}) {
+  if (!allMatches || allMatches.length === 0) return [];
+  if (minCards <= 1 && allMatches.length === 1) {
+    return allMatches;
+  }
+
+  const maxRowDy = Math.max(48, Math.round(screenH * 0.06));
+  const minCardDx = Math.max(180, Math.round(screenW * 0.12));
+
+  let bestRow = [];
+  let bestScore = -1;
+
+  for (const anchor of allMatches) {
+    // Gather candidates aligned on the same horizontal band as anchor
+    const aligned = allMatches
+      .filter((m) => Math.abs((m.box.y + m.box.h / 2) - (anchor.box.y + anchor.box.h / 2)) <= maxRowDy)
+      .sort((a, b) => a.box.x - b.box.x);
+
+    // Greedily pick well-spaced left-to-right cards (keeping higher confidence if two are too close in X)
+    const spaced = [];
+    for (const item of aligned) {
+      if (spaced.length === 0) {
+        spaced.push(item);
+        continue;
+      }
+      const prev = spaced[spaced.length - 1];
+      const dx = (item.box.x + item.box.w / 2) - (prev.box.x + prev.box.w / 2);
+      if (dx >= minCardDx) {
+        spaced.push(item);
+      } else if (item.confidence > prev.confidence) {
+        spaced[spaced.length - 1] = item;
+      }
+    }
+
+    const row = spaced.slice(0, 3);
+    const score =
+      row.length * 10 + row.reduce((sum, m) => sum + m.confidence, 0);
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestRow = row;
+    }
+  }
+
+  if (bestRow.length < minCards) {
+    return [];
+  }
+
+  return bestRow.sort((a, b) => a.box.x - b.box.x);
+}
+
+/**
+ * Match OCR spans against all 238 official Chinese augment names,
+ * filtering out in-game chat pings, tiny descriptions, and non-card layouts.
+ */
+function matchAugmentsInSpans(spans, augments, { screenW = 1920, screenH = 1080, minCards = 2 } = {}) {
   const candidates = augments
     .map((aug) => ({
       aug,
@@ -151,23 +230,36 @@ function matchAugmentsInSpans(spans, augments) {
     }))
     .filter((c) => c.normZh.length >= 2);
 
+  // Card titles are bold headers; tiny chat text & body descriptions are noticeably smaller
+  const minTitleHeight = Math.max(15, Math.round(screenH * 0.0145));
+
   // Best match per augment id
   const bestByAugId = new Map();
 
   for (const span of spans) {
     const text = span.normText;
-    if (!text || text.length < 2 || text.length > 40) continue;
+    if (!text || text.length < 2 || text.length > 26) continue;
 
-    // 1. Substring exact matches (handles cases where two augment titles landed in one span!)
-    let foundSubstring = false;
+    // Filter out chat box / edge HUD / tiny font / obvious chat ping lines
+    if (isChatZoneBox(span.box, screenW, screenH)) continue;
+    if (span.box.h < minTitleHeight) continue;
+    if (isLikelyChatOrSentence(span.rawText)) continue;
+
+    // 1. Exact / near-exact title match (allow at most 3 stray noise chars in the same title span)
+    let foundExact = false;
     for (const cand of candidates) {
       const target = cand.normZh;
       const idx = text.indexOf(target);
       if (idx !== -1) {
-        // Avoid accidental 2-char hits inside long unrelated sentences
-        if (target.length === 2 && text.length > 5) continue;
-        const score = text.length === target.length ? 1.0 : 0.96;
+        const extraChars = text.length - target.length;
+        // Real augment titles stand alone on their card header; reject names buried inside sentences
+        if (target.length <= 2 && extraChars > 1) continue;
+        if (extraChars > 3) continue;
+
+        const score = extraChars === 0 ? 1.0 : 0.96;
         const box = sliceSpanBox(span, idx, target.length);
+        if (isChatZoneBox(box, screenW, screenH) || box.h < minTitleHeight) continue;
+
         const existing = bestByAugId.get(cand.aug.id);
         if (!existing || score > existing.confidence) {
           bestByAugId.set(cand.aug.id, {
@@ -177,10 +269,10 @@ function matchAugmentsInSpans(spans, augments) {
             box,
           });
         }
-        foundSubstring = true;
+        foundExact = true;
       }
     }
-    if (foundSubstring) continue;
+    if (foundExact) continue;
 
     // 2. Fuzzy Levenshtein match for single-title spans (tolerates 1-2 OCR char slips!)
     if (text.length <= 14) {
@@ -191,7 +283,6 @@ function matchAugmentsInSpans(spans, augments) {
         if (Math.abs(text.length - target.length) > Math.ceil(maxLen * 0.35)) continue;
         const dist = levenshtein(text, target);
         const sim = 1 - dist / maxLen;
-        // Stricter threshold for very short names
         const minThreshold = target.length <= 3 ? 0.74 : 0.68;
         if (sim >= minThreshold && (!topMatch || sim > topMatch.confidence)) {
           topMatch = {
@@ -212,28 +303,7 @@ function matchAugmentsInSpans(spans, augments) {
   }
 
   const allMatches = Array.from(bestByAugId.values());
-  if (allMatches.length <= 3) {
-    return allMatches.sort((a, b) => a.box.x - b.box.x);
-  }
-
-  // If >3 matches, prefer a horizontal row cluster of up to 3 cards (standard ARAM: Mayhem 3-pick-1 layout)
-  let bestCluster = [];
-  for (const anchor of allMatches) {
-    const cluster = allMatches
-      .filter((m) => Math.abs(m.box.y - anchor.box.y) <= 130)
-      .sort((a, b) => b.confidence - a.confidence)
-      .slice(0, 3);
-    if (
-      cluster.length > bestCluster.length ||
-      (cluster.length === bestCluster.length &&
-        cluster.reduce((s, m) => s + m.confidence, 0) >
-          bestCluster.reduce((s, m) => s + m.confidence, 0))
-    ) {
-      bestCluster = cluster;
-    }
-  }
-
-  return bestCluster.sort((a, b) => a.box.x - b.box.x);
+  return selectHorizontalCardRow(allMatches, { screenW, screenH, minCards });
 }
 
 class OcrService {
@@ -256,6 +326,7 @@ class OcrService {
     this.manualChampionId = null;
     this.round = null;
     this.previewTimer = null;
+    this.lastShownOverlay = null; // { championId, signature, boxesById, rowY }
 
     this.state = {
       autoRunning: false,
@@ -463,6 +534,7 @@ class OcrService {
       clearTimeout(this.previewTimer);
       this.previewTimer = null;
     }
+    this.lastShownOverlay = null;
     this.state.isPreview = false;
     this.state.detectedCards = [];
     this._sendToOverlay({ cmd: 'hide' });
@@ -478,6 +550,7 @@ class OcrService {
     if (ocrRes.skipped && ocrRes.reason === 'not_in_game') {
       this.emptyStreak = 0;
       if (!this.state.isPreview) {
+        this.lastShownOverlay = null;
         this.state.detectedCards = [];
         this._sendToOverlay({ cmd: 'hide' });
       }
@@ -485,18 +558,25 @@ class OcrService {
     }
 
     const overview = await dataService.getOverview();
+    const screenW = ocrRes.screenW || 1920;
+    const screenH = ocrRes.screenH || 1080;
     const spans = buildTextSpans(ocrRes.words || []);
-    const matched = matchAugmentsInSpans(spans, overview.augments);
+    const matched = matchAugmentsInSpans(spans, overview.augments, {
+      screenW,
+      screenH,
+      minCards,
+    });
 
     this.state.lastScanAt = new Date().toISOString();
     this.state.lastScanMs = ocrRes.elapsedMs || 0;
     this.state.lastError = '';
-    this.state.screenW = ocrRes.screenW || 1920;
-    this.state.screenH = ocrRes.screenH || 1080;
+    this.state.screenW = screenW;
+    this.state.screenH = screenH;
 
     if (matched.length < minCards) {
       this.emptyStreak++;
       if (!this.state.isPreview && this.emptyStreak >= 2) {
+        this.lastShownOverlay = null;
         this.state.detectedCards = [];
         this._sendToOverlay({ cmd: 'hide' });
       }
@@ -510,6 +590,30 @@ class OcrService {
     this.emptyStreak = 0;
     this.state.isPreview = false;
     const champId = championIdOverride || this._resolveChampionId();
+
+    // Stabilize card anchors: if the same augment set is still on screen, keep locked positions (zero jitter!)
+    const signature = matched
+      .map((m) => m.augmentId)
+      .sort((a, b) => a - b)
+      .join(',');
+
+    if (
+      this.lastShownOverlay &&
+      this.lastShownOverlay.championId === champId &&
+      this.lastShownOverlay.signature === signature &&
+      this.state.detectedCards.length === matched.length
+    ) {
+      return {
+        detectedCards: this.state.detectedCards,
+        elapsedMs: ocrRes.elapsedMs || 0,
+        unchanged: true,
+      };
+    }
+
+    // If user rerolled 1 card, preserve existing locked Y & unchanged card boxes so nothing jumps
+    const prevBoxes = this.lastShownOverlay?.boxesById || new Map();
+    const lockedRowY = this.lastShownOverlay?.rowY ?? Math.min(...matched.map((m) => m.box.y));
+
     const comparison = await dataService.compareAugments({
       championId: champId,
       augmentIds: matched.map((m) => m.augmentId),
@@ -517,10 +621,19 @@ class OcrService {
     });
 
     const cmpById = new Map((comparison.items || []).map((it) => [it.id, it]));
+    const nextBoxesById = new Map();
     const cards = matched
       .map((m) => {
         const cmp = cmpById.get(m.augmentId);
         if (!cmp) return null;
+        const prevBox = prevBoxes.get(cmp.id);
+        const stableBox = prevBox
+          ? prevBox
+          : {
+              ...m.box,
+              y: Math.abs(m.box.y - lockedRowY) <= 60 ? lockedRowY : m.box.y,
+            };
+        nextBoxesById.set(cmp.id, stableBox);
         return {
           id: cmp.id,
           name: cmp.name,
@@ -535,11 +648,17 @@ class OcrService {
           diffFromBest: cmp.diffFromBest,
           verdict: cmp.verdict,
           confidence: m.confidence,
-          box: m.box,
+          box: stableBox,
         };
       })
       .filter(Boolean);
 
+    this.lastShownOverlay = {
+      championId: champId,
+      signature,
+      boxesById: nextBoxesById,
+      rowY: cards.length > 0 ? Math.min(...cards.map((c) => c.box.y)) : lockedRowY,
+    };
     this.state.activeChampionId = champId;
     this.state.detectedCards = cards;
 
@@ -612,6 +731,7 @@ class OcrService {
   stopAutoScan(closeOverlay = true) {
     this.autoRunning = false;
     this.state.autoRunning = false;
+    this.lastShownOverlay = null;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;

@@ -39,6 +39,7 @@ SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
 WM_HOTKEY = 0x0312
 VK_F8 = 0x77
@@ -169,6 +170,7 @@ class HextechOverlay:
     def __init__(self):
         self.cmd_queue = queue.Queue()
         self.active_payload = None
+        self.last_render_key = None
         self.is_preview = False
         self.is_visible = False
         self.fg_tick = 0
@@ -224,6 +226,8 @@ class HextechOverlay:
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
+            # Exclude this overlay from desktop screen capture so OCR never reads our own badges!
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         except Exception as e:
             emit({"warn": f"click-through setup failed: {e}"})
 
@@ -279,6 +283,7 @@ class HextechOverlay:
     def _hide_window(self, clear_payload=False):
         if clear_payload:
             self.active_payload = None
+            self.last_render_key = None
             self.is_preview = False
             self.canvas.delete("all")
         if self.is_visible:
@@ -292,14 +297,15 @@ class HextechOverlay:
         self.is_visible = True
 
     def _render_cards(self, payload):
-        self.canvas.delete("all")
         cards = payload.get("cards") or []
         if not cards:
             self._hide_window(clear_payload=True)
             return
 
-        self.active_payload = payload
-        self.is_preview = bool(payload.get("isPreview"))
+        # Compute stable render key so identical cards at near-identical positions never flicker or jump
+        is_preview = bool(payload.get("isPreview"))
+        champ_name = payload.get("championName") or ""
+        card_ids_key = tuple(c.get("id") for c in cards)
 
         # Refresh screen size in case resolution changed
         sw = self.root.winfo_screenwidth()
@@ -308,31 +314,20 @@ class HextechOverlay:
             self.screen_w, self.screen_h = sw, sh
             self.root.geometry(f"{sw}x{sh}+0+0")
             self.canvas.configure(width=sw, height=sh)
+            self.last_render_key = None
 
         # Scale layout cleanly with physical resolution (1080p=1.0, 1440p=1.33, 4K=1.65)
         scale = max(1.0, min(1.75, sh / 1080.0))
         def px(val):
             return int(round(val * scale))
 
-        # Negative Tk font sizes specify exact pixels (immune to Windows DPI double-scaling)
-        font_banner = ("Microsoft YaHei UI", -px(14), "bold")
-        font_best_tag = ("Microsoft YaHei UI", -px(13), "bold")
-        font_rank = ("Microsoft YaHei UI", -px(12), "bold")
-        font_rarity = ("Microsoft YaHei UI", -px(12), "bold")
-        font_name = ("Microsoft YaHei UI", -px(15), "bold")
-        font_wr = ("Segoe UI", -px(30), "bold")
-        font_lift = ("Microsoft YaHei UI", -px(13), "bold")
-        font_sub = ("Microsoft YaHei UI", -px(12))
-
-        champ_name = payload.get("championName") or ""
-
         badge_w = px(276)
         badge_h = px(132)
         gap_x = px(16)
         margin = px(16)
 
-        # Compute target rects above each recognized augment card
-        placements = []
+        # Compute uniform row anchor Y so all 3 badges align on a crisp, steady horizontal line
+        raw_anchors = []
         for idx, card in enumerate(cards):
             box = card.get("box")
             rel = card.get("relativeAnchor")
@@ -345,16 +340,19 @@ class HextechOverlay:
             else:
                 anchor_cx = sw * (0.28 + idx * 0.22)
                 anchor_y = sh * 0.34
+            raw_anchors.append((anchor_cx, anchor_y, card))
 
+        uniform_anchor_y = min(a[1] for a in raw_anchors)
+        row_y1 = int(uniform_anchor_y - badge_h - px(24))
+        if row_y1 < px(56):
+            row_y1 = int(uniform_anchor_y + px(48))
+        row_y1 = max(margin, min(sh - badge_h - margin, row_y1))
+
+        placements = []
+        for anchor_cx, _anchor_y, card in raw_anchors:
             x1 = int(anchor_cx - badge_w / 2)
-            # Place cleanly ABOVE the augment title
-            y1 = int(anchor_y - badge_h - px(24))
-            if y1 < px(56):
-                y1 = int(anchor_y + px(48))
-
             x1 = max(margin, min(sw - badge_w - margin, x1))
-            y1 = max(margin, min(sh - badge_h - margin, y1))
-            placements.append([x1, y1, card])
+            placements.append([x1, row_y1, card])
 
         # Prevent horizontal overlap between adjacent badges
         placements.sort(key=lambda item: item[0])
@@ -362,6 +360,33 @@ class HextechOverlay:
             prev_x = placements[i - 1][0]
             if placements[i][0] < prev_x + badge_w + gap_x:
                 placements[i][0] = min(sw - badge_w - margin, prev_x + badge_w + gap_x)
+
+        # Quantize positions to 12px grid for stability check so tiny OCR pixel jitter won't trigger redraw
+        render_key = (
+            is_preview,
+            champ_name,
+            card_ids_key,
+            tuple((p[0] // 12, p[1] // 12) for p in placements),
+        )
+        if self.last_render_key == render_key and self.active_payload is not None:
+            if (is_preview or is_game_foreground()) and not self.is_visible:
+                self._show_window()
+            return
+
+        self.last_render_key = render_key
+        self.active_payload = payload
+        self.is_preview = is_preview
+        self.canvas.delete("all")
+
+        # Negative Tk font sizes specify exact pixels (immune to Windows DPI double-scaling)
+        font_banner = ("Microsoft YaHei UI", -px(14), "bold")
+        font_best_tag = ("Microsoft YaHei UI", -px(13), "bold")
+        font_rank = ("Microsoft YaHei UI", -px(12), "bold")
+        font_rarity = ("Microsoft YaHei UI", -px(12), "bold")
+        font_name = ("Microsoft YaHei UI", -px(15), "bold")
+        font_wr = ("Segoe UI", -px(30), "bold")
+        font_lift = ("Microsoft YaHei UI", -px(13), "bold")
+        font_sub = ("Microsoft YaHei UI", -px(12))
 
         # Top banner sized to fit its text cleanly
         banner_text = (
