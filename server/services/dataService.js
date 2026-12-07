@@ -6,15 +6,21 @@ const CACHE_DIR = runtime.cacheDir;
 const BAND_CACHE_DIR = path.join(CACHE_DIR, 'cn_bands');
 const SKILLS_CACHE_DIR = path.join(CACHE_DIR, 'skills');
 
-const DATA_TTL_MS = 3 * 60 * 60 * 1000; // 3 hours
+const DATA_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
+const STALE_RETRY_COOLDOWN_MS = 15 * 60 * 1000; // 15 min cooldown after offline fallback
 const SKILLS_TTL_MS = 12 * 60 * 60 * 1000; // 12 hours
 
 // Primary CN data source: czgreat/aramhex-data (CC BY-NC 4.0, 35M+ CN server games)
-// Dual-mirror: GitHub Raw (freshest) + jsDelivr CDN (fast domestic fallback)
+// Multi-mirror with domestic-friendly CDNs first + sticky mirror selection
 const ARAMHEX_MIRRORS = [
-  'https://raw.githubusercontent.com/czgreat/aramhex-data/main',
+  'https://cdn.jsdmirror.com/gh/czgreat/aramhex-data@main',
+  'https://fastly.jsdelivr.net/gh/czgreat/aramhex-data@main',
   'https://cdn.jsdelivr.net/gh/czgreat/aramhex-data@main',
+  'https://gh-proxy.com/https://raw.githubusercontent.com/czgreat/aramhex-data/main',
+  'https://ghfast.top/https://raw.githubusercontent.com/czgreat/aramhex-data/main',
+  'https://raw.githubusercontent.com/czgreat/aramhex-data/main',
 ];
+let preferredMirror = ARAMHEX_MIRRORS[0];
 const CDRAGON_BASE = 'https://raw.communitydragon.org/latest';
 
 export const VALID_BANDS = {
@@ -145,16 +151,25 @@ async function fetchJson(url, timeoutMs = 15000) {
   }
 }
 
-async function fetchAramHexJson(relPath, timeoutMs = 15000) {
+async function fetchAramHexJson(relPath, timeoutMs = 10000) {
+  const cleanRel = relPath.replace(/^\//, '');
+  const ordered = [preferredMirror, ...ARAMHEX_MIRRORS.filter((m) => m !== preferredMirror)];
+  const perMirrorTimeout = Math.min(timeoutMs, 10000);
   let lastErr = null;
-  for (const base of ARAMHEX_MIRRORS) {
+  for (const base of ordered) {
     try {
-      return await fetchJson(`${base}/${relPath.replace(/^\//, '')}`, timeoutMs);
+      const data = await fetchJson(`${base}/${cleanRel}`, perMirrorTimeout);
+      if (preferredMirror !== base) {
+        preferredMirror = base;
+        console.log(`[DataService] Active mirror switched to: ${base}`);
+      }
+      return data;
     } catch (err) {
-      lastErr = err;
+      const reason = err?.cause?.code || err?.message || String(err);
+      lastErr = new Error(`${reason} (${base})`);
     }
   }
-  throw lastErr || new Error(`Failed to fetch ${relPath} from all mirrors`);
+  throw lastErr || new Error(`Failed to fetch ${cleanRel} from all mirrors`);
 }
 
 async function readCacheFile(filePath, maxAgeMs) {
@@ -325,10 +340,14 @@ class DataService {
       return this.staticCache;
     })()
       .catch(async (err) => {
-        console.error('[DataService] Static bundle fetch failed:', err.message);
+        console.warn('[DataService] Static bundle fetch failed:', err.message);
         const stale = await readCacheFile(cacheFile, Number.MAX_SAFE_INTEGER);
         if (stale) {
-          this.staticCache = { ...stale.data, fetchedAt: stale.mtime };
+          console.log('[DataService] Using local cached static bundle (will retry online in 15 min).');
+          this.staticCache = {
+            ...stale.data,
+            fetchedAt: Date.now() - DATA_TTL_MS + STALE_RETRY_COOLDOWN_MS,
+          };
           return this.staticCache;
         }
         throw err;
@@ -364,10 +383,14 @@ class DataService {
 
     const task = this._fetchAndBuildBand(band, cacheFile, forceRefresh)
       .catch(async (err) => {
-        console.error(`[DataService] Band(${band}) fetch failed:`, err.message);
+        console.warn(`[DataService] Band(${band}) fetch failed:`, err.message);
         const stale = await readCacheFile(cacheFile, Number.MAX_SAFE_INTEGER);
         if (stale) {
-          const hydrated = { ...stale.data, fetchedAt: stale.mtime };
+          console.log(`[DataService] Using local cached band(${band}) data (will retry online in 15 min).`);
+          const hydrated = {
+            ...stale.data,
+            fetchedAt: Date.now() - DATA_TTL_MS + STALE_RETRY_COOLDOWN_MS,
+          };
           this.bandCache.set(band, hydrated);
           return hydrated;
         }
