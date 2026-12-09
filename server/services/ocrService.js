@@ -146,11 +146,23 @@ function isChatZoneBox(box, screenW, screenH) {
   if (!box || !screenW || !screenH) return false;
   const cx = box.x + box.w / 2;
   const cy = box.y + box.h / 2;
-  // Standard LoL chat area sits at bottom-left; also exclude extreme edges & bottom HUD
-  if (cx < screenW * 0.34 && cy > screenH * 0.52) return true;
-  if (cy < screenH * 0.14 || cy > screenH * 0.70) return true;
-  if (cx < screenW * 0.10 || cx > screenW * 0.90) return true;
+  // Standard LoL chat area sits at far bottom-left; avoid clipping leftmost augment card (cx ~26-34%, cy ~48-58%)
+  if (cx < screenW * 0.24 && cy > screenH * 0.62) return true;
+  if (cy < screenH * 0.12 || cy > screenH * 0.74) return true;
+  if (cx < screenW * 0.08 || cx > screenW * 0.92) return true;
   return false;
+}
+
+function isInsideOverlayBounds(box, bounds) {
+  if (!box || !bounds) return false;
+  const cx = box.x + box.w / 2;
+  const cy = box.y + box.h / 2;
+  return (
+    cx >= bounds.x1 &&
+    cx <= bounds.x2 &&
+    cy >= bounds.y1 &&
+    cy <= bounds.y2
+  );
 }
 
 function isLikelyChatOrSentence(rawText) {
@@ -221,7 +233,11 @@ function selectHorizontalCardRow(allMatches, { screenW = 1920, screenH = 1080, m
  * Match OCR spans against all 238 official Chinese augment names,
  * filtering out in-game chat pings, tiny descriptions, and non-card layouts.
  */
-function matchAugmentsInSpans(spans, augments, { screenW = 1920, screenH = 1080, minCards = 2 } = {}) {
+function matchAugmentsInSpans(
+  spans,
+  augments,
+  { screenW = 1920, screenH = 1080, minCards = 2, excludeBounds = null } = {}
+) {
   const candidates = augments
     .map((aug) => ({
       aug,
@@ -230,8 +246,8 @@ function matchAugmentsInSpans(spans, augments, { screenW = 1920, screenH = 1080,
     }))
     .filter((c) => c.normZh.length >= 2);
 
-  // Card titles are bold headers; tiny chat text & body descriptions are noticeably smaller
-  const minTitleHeight = Math.max(15, Math.round(screenH * 0.0145));
+  // Card titles are bold headers; keep threshold forgiving for 2K/4K downscaled short titles
+  const minTitleHeight = Math.max(12, Math.round(screenH * 0.011));
 
   // Best match per augment id
   const bestByAugId = new Map();
@@ -240,7 +256,8 @@ function matchAugmentsInSpans(spans, augments, { screenW = 1920, screenH = 1080,
     const text = span.normText;
     if (!text || text.length < 2 || text.length > 26) continue;
 
-    // Filter out chat box / edge HUD / tiny font / obvious chat ping lines
+    // Filter out our own overlay strip, chat box, edge HUD, tiny font, and obvious chat ping lines
+    if (isInsideOverlayBounds(span.box, excludeBounds)) continue;
     if (isChatZoneBox(span.box, screenW, screenH)) continue;
     if (span.box.h < minTitleHeight) continue;
     if (isLikelyChatOrSentence(span.rawText)) continue;
@@ -258,6 +275,7 @@ function matchAugmentsInSpans(spans, augments, { screenW = 1920, screenH = 1080,
 
         const score = extraChars === 0 ? 1.0 : 0.96;
         const box = sliceSpanBox(span, idx, target.length);
+        if (isInsideOverlayBounds(box, excludeBounds)) continue;
         if (isChatZoneBox(box, screenW, screenH) || box.h < minTitleHeight) continue;
 
         const existing = bestByAugId.get(cand.aug.id);
@@ -303,7 +321,8 @@ function matchAugmentsInSpans(spans, augments, { screenW = 1920, screenH = 1080,
   }
 
   const allMatches = Array.from(bestByAugId.values());
-  return selectHorizontalCardRow(allMatches, { screenW, screenH, minCards });
+  const row = selectHorizontalCardRow(allMatches, { screenW, screenH, minCards });
+  return { row, allMatches };
 }
 
 class OcrService {
@@ -316,18 +335,26 @@ class OcrService {
 
     this.overlayProc = null;
     this.overlayRunning = false;
+    this.overlayReady = false;
+    this.overlayReadyPromise = null;
+    this.overlayReadyResolve = null;
+    this.overlayBounds = null; // { x1, y1, x2, y2 } reported by overlay.py
 
     this.autoRunning = false;
     this.autoIntervalMs = 450;
     this.pollTimer = null;
     this.isScanning = false;
+    this.activeScanPromise = null;
     this.emptyStreak = 0;
+    this.notInGameStreak = 0;
+    this.lastDetectedAt = 0;
+    this.manualHoldUntil = 0;
 
     this.manualChampionId = null;
     this.round = null;
     this.band = 'all';
     this.previewTimer = null;
-    this.lastShownOverlay = null; // { championId, band, signature, boxesById, rowY }
+    this.lastShownOverlay = null; // { championId, band, signature, cardIds, boxesById, rowY, payload }
 
     this.state = {
       autoRunning: false,
@@ -486,7 +513,18 @@ class OcrService {
 
       this.overlayProc = proc;
       this.overlayRunning = true;
+      this.overlayReady = false;
+      this.overlayBounds = null;
       this.state.overlayRunning = true;
+      this.overlayReadyPromise = new Promise((resolve) => {
+        this.overlayReadyResolve = resolve;
+        setTimeout(() => {
+          if (this.overlayReadyResolve === resolve) {
+            this.overlayReadyResolve = null;
+            resolve(false);
+          }
+        }, 2500);
+      });
 
       const rl = readline.createInterface({ input: proc.stdout });
       rl.on('line', (line) => {
@@ -494,7 +532,16 @@ class OcrService {
         if (!trimmed) return;
         try {
           const evt = JSON.parse(trimmed);
-          if (evt.event === 'hotkey') {
+          if (evt.ready) {
+            this.overlayReady = true;
+            if (this.overlayReadyResolve) {
+              const fn = this.overlayReadyResolve;
+              this.overlayReadyResolve = null;
+              fn(true);
+            }
+          } else if (evt.event === 'bounds') {
+            this.overlayBounds = evt.visible ? evt.bounds || null : null;
+          } else if (evt.event === 'hotkey') {
             if (evt.key === 'F8') {
               console.log('[OcrService] Hotkey F8 -> manual scan');
               this.scanOnce({ minCards: 1 }).catch(() => {});
@@ -520,6 +567,13 @@ class OcrService {
       proc.on('exit', () => {
         this.overlayProc = null;
         this.overlayRunning = false;
+        this.overlayReady = false;
+        this.overlayBounds = null;
+        if (this.overlayReadyResolve) {
+          const fn = this.overlayReadyResolve;
+          this.overlayReadyResolve = null;
+          fn(false);
+        }
         this.state.overlayRunning = false;
       });
       return true;
@@ -528,6 +582,15 @@ class OcrService {
       this.state.lastError = `启动悬浮窗失败: ${err.message}`;
       return false;
     }
+  }
+
+  async _waitOverlayReady() {
+    this.ensureOverlayRunning();
+    if (this.overlayReady) return true;
+    if (this.overlayReadyPromise) {
+      await this.overlayReadyPromise;
+    }
+    return this.overlayReady;
   }
 
   _sendToOverlay(payload) {
@@ -545,36 +608,48 @@ class OcrService {
       this.previewTimer = null;
     }
     this.lastShownOverlay = null;
+    this.overlayBounds = null;
+    this.emptyStreak = 0;
+    this.notInGameStreak = 0;
+    this.manualHoldUntil = 0;
     this.state.isPreview = false;
     this.state.detectedCards = [];
     this._sendToOverlay({ cmd: 'hide' });
     return this.getStatus();
   }
 
-  async _processOcrResult(ocrRes, { minCards = 2, championIdOverride = null } = {}) {
+  async _processOcrResult(ocrRes, { minCards = 2, championIdOverride = null, manual = false } = {}) {
     if (!ocrRes || !ocrRes.ok) {
       this.state.lastError = ocrRes?.error || 'OCR 扫描失败';
       return { detectedCards: [], elapsedMs: 0, error: this.state.lastError };
     }
 
+    const now = Date.now();
+    const inManualHold = !manual && now < this.manualHoldUntil;
+
     if (ocrRes.skipped && ocrRes.reason === 'not_in_game') {
       this.emptyStreak = 0;
-      if (!this.state.isPreview) {
+      this.notInGameStreak++;
+      // Keep preview or recent manual scan visible; require 2 consecutive ticks before hiding auto overlay
+      if (!this.state.isPreview && !inManualHold && this.notInGameStreak >= 2) {
         this.lastShownOverlay = null;
+        this.overlayBounds = null;
         this.state.detectedCards = [];
         this._sendToOverlay({ cmd: 'hide' });
       }
       return { detectedCards: [], skipped: true, reason: 'not_in_game', elapsedMs: 0 };
     }
+    this.notInGameStreak = 0;
 
     const overview = await dataService.getOverview(false, this.band);
     const screenW = ocrRes.screenW || 1920;
     const screenH = ocrRes.screenH || 1080;
     const spans = buildTextSpans(ocrRes.words || []);
-    const matched = matchAugmentsInSpans(spans, overview.augments, {
+    const { row: matched, allMatches } = matchAugmentsInSpans(spans, overview.augments, {
       screenW,
       screenH,
       minCards,
+      excludeBounds: this.overlayBounds,
     });
 
     this.state.lastScanAt = new Date().toISOString();
@@ -584,20 +659,65 @@ class OcrService {
     this.state.screenH = screenH;
 
     if (matched.length < minCards) {
+      // If we are already displaying a confirmed card set and at least 1 of its cards is still on screen
+      // at roughly the same row, the picker is STILL OPEN (just 1-2 cards flickered/hovered) -> keep showing!
+      if (!manual && this.lastShownOverlay && this.lastShownOverlay.cardIds?.size > 0) {
+        const rowTol = Math.max(80, Math.round(screenH * 0.09));
+        const stillAlive = allMatches.some(
+          (m) =>
+            this.lastShownOverlay.cardIds.has(m.augmentId) &&
+            Math.abs(m.box.y - this.lastShownOverlay.rowY) <= rowTol
+        );
+        if (stillAlive) {
+          this.emptyStreak = 0;
+          this.lastDetectedAt = now;
+          this._sendToOverlay({ cmd: 'keepalive' });
+          return {
+            detectedCards: this.state.detectedCards,
+            matchedCount: allMatches.length,
+            elapsedMs: ocrRes.elapsedMs || 0,
+            retained: true,
+          };
+        }
+      }
+
+      if (inManualHold) {
+        return {
+          detectedCards: this.state.detectedCards,
+          matchedCount: matched.length,
+          elapsedMs: ocrRes.elapsedMs || 0,
+          retained: true,
+        };
+      }
+
       this.emptyStreak++;
-      if (!this.state.isPreview && this.emptyStreak >= 2) {
+      const sinceLastSeen = now - this.lastDetectedAt;
+      // Grace window (~2.6s & >=4 consecutive empty frames) prevents transient VFX/hover from flashing overlay away
+      if (!manual && !this.state.isPreview && this.emptyStreak >= 4 && sinceLastSeen >= 2600) {
         this.lastShownOverlay = null;
+        this.overlayBounds = null;
         this.state.detectedCards = [];
         this._sendToOverlay({ cmd: 'hide' });
       }
       return {
-        detectedCards: [],
+        detectedCards: manual ? [] : this.state.detectedCards,
         matchedCount: matched.length,
         elapsedMs: ocrRes.elapsedMs || 0,
+        message: manual
+          ? '未在当前屏幕中央区域识别到海克斯卡片（请确认海克斯三选一界面可见且游戏为无边框模式）'
+          : undefined,
       };
     }
 
     this.emptyStreak = 0;
+    this.lastDetectedAt = now;
+    if (manual) {
+      // Hold manual scan visible for 12s so auto-scan or non-game foreground won't immediately clear it
+      this.manualHoldUntil = now + 12000;
+    } else if (matched.length >= 2) {
+      // Auto-scan found a full 2-3 card set in-game; seamlessly take over from any older manual hold
+      this.manualHoldUntil = 0;
+    }
     this.state.isPreview = false;
     const champId = championIdOverride || this._resolveChampionId();
 
@@ -608,12 +728,17 @@ class OcrService {
       .join(',');
 
     if (
+      !manual &&
       this.lastShownOverlay &&
       this.lastShownOverlay.championId === champId &&
       this.lastShownOverlay.band === this.band &&
       this.lastShownOverlay.signature === signature &&
       this.state.detectedCards.length === matched.length
     ) {
+      // Ensure overlay is still visible if it was temporarily hidden (overlay deduplicates via render_key)
+      if (this.overlayRunning && this.lastShownOverlay.payload) {
+        this._sendToOverlay({ cmd: 'keepalive' });
+      }
       return {
         detectedCards: this.state.detectedCards,
         elapsedMs: ocrRes.elapsedMs || 0,
@@ -666,50 +791,83 @@ class OcrService {
       })
       .filter(Boolean);
 
+    const showPayload = {
+      cmd: 'show',
+      championName: comparison.champion?.name || '',
+      championWinRate: comparison.champion?.winRate || 0,
+      screenW,
+      screenH,
+      isPreview: false,
+      forceVisible: Boolean(manual),
+      cards,
+    };
+
     this.lastShownOverlay = {
       championId: champId,
       band: this.band,
       signature,
+      cardIds: new Set(cards.map((c) => c.id)),
       boxesById: nextBoxesById,
       rowY: cards.length > 0 ? Math.min(...cards.map((c) => c.box.y)) : lockedRowY,
+      payload: showPayload,
     };
     this.state.activeChampionId = champId;
     this.state.detectedCards = cards;
 
     if (this.overlayRunning && cards.length > 0) {
-      this._sendToOverlay({
-        cmd: 'show',
-        championName: comparison.champion?.name || '',
-        championWinRate: comparison.champion?.winRate || 0,
-        screenW,
-        screenH,
-        isPreview: false,
-        cards,
-      });
+      this._sendToOverlay(showPayload);
     }
 
     return {
       champion: comparison.champion,
       detectedCards: cards,
       elapsedMs: ocrRes.elapsedMs || 0,
+      message: manual ? `已识别到 ${cards.length} 张海克斯卡片并显示在桌面悬浮窗` : undefined,
     };
   }
 
   async scanOnce({ minCards = 1, championId = null } = {}) {
-    if (this.isScanning) return { busy: true, detectedCards: this.state.detectedCards };
+    // If an auto-scan frame is currently in flight, wait briefly for it to finish instead of silently dropping!
+    if (this.isScanning && this.activeScanPromise) {
+      await Promise.race([
+        this.activeScanPromise.catch(() => {}),
+        new Promise((r) => setTimeout(r, 1500)),
+      ]);
+    }
+    if (this.isScanning) {
+      return {
+        busy: true,
+        detectedCards: this.state.detectedCards,
+        message: 'OCR 正在处理上一帧，请稍后再试',
+      };
+    }
+
     this.isScanning = true;
-    try {
-      this.ensureOverlayRunning();
+    const run = (async () => {
+      await this._waitOverlayReady();
       const ocrRes = await this._sendWorkerCommand({ cmd: 'scan' });
-      return await this._processOcrResult(ocrRes, { minCards, championIdOverride: championId });
+      return await this._processOcrResult(ocrRes, {
+        minCards,
+        championIdOverride: championId,
+        manual: true,
+      });
+    })();
+    this.activeScanPromise = run;
+    try {
+      return await run;
     } finally {
+      if (this.activeScanPromise === run) this.activeScanPromise = null;
       this.isScanning = false;
     }
   }
 
   async scanImageFile(filePath, { minCards = 1, championId = null } = {}) {
     const ocrRes = await this._sendWorkerCommand({ cmd: 'scan_file', path: filePath });
-    return await this._processOcrResult(ocrRes, { minCards, championIdOverride: championId });
+    return await this._processOcrResult(ocrRes, {
+      minCards,
+      championIdOverride: championId,
+      manual: true,
+    });
   }
 
   async startAutoScan({ championId, round, band, intervalMs } = {}) {
@@ -721,7 +879,7 @@ class OcrService {
     }
 
     dataService.getBandBundle(this.band, false).catch(() => {});
-    this.ensureOverlayRunning();
+    await this._waitOverlayReady();
     await this._ensureWorker();
 
     this.autoRunning = true;
@@ -732,12 +890,19 @@ class OcrService {
     this.pollTimer = setInterval(async () => {
       if (!this.autoRunning || this.isScanning || this.state.isPreview) return;
       this.isScanning = true;
+      const run = (async () => {
+        try {
+          const ocrRes = await this._sendWorkerCommand({ cmd: 'scan', onlyInGame: true });
+          await this._processOcrResult(ocrRes, { minCards: 2, manual: false });
+        } catch (err) {
+          this.state.lastError = err.message;
+        }
+      })();
+      this.activeScanPromise = run;
       try {
-        const ocrRes = await this._sendWorkerCommand({ cmd: 'scan', onlyInGame: true });
-        await this._processOcrResult(ocrRes, { minCards: 2 });
-      } catch (err) {
-        this.state.lastError = err.message;
+        await run;
       } finally {
+        if (this.activeScanPromise === run) this.activeScanPromise = null;
         this.isScanning = false;
       }
     }, this.autoIntervalMs);
@@ -749,6 +914,10 @@ class OcrService {
     this.autoRunning = false;
     this.state.autoRunning = false;
     this.lastShownOverlay = null;
+    this.overlayBounds = null;
+    this.manualHoldUntil = 0;
+    this.emptyStreak = 0;
+    this.notInGameStreak = 0;
     if (this.pollTimer) {
       clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -762,6 +931,7 @@ class OcrService {
       }
       this.overlayProc = null;
       this.overlayRunning = false;
+      this.overlayReady = false;
       this.state.overlayRunning = false;
       this.state.detectedCards = [];
     } else {
@@ -772,7 +942,7 @@ class OcrService {
   }
 
   async showPreviewOverlay({ championId, band, durationMs = 10000 } = {}) {
-    this.ensureOverlayRunning();
+    await this._waitOverlayReady();
     const champId = championId || this._resolveChampionId();
     const useBand = band || this.band;
     const detail = await dataService.getChampionDetail(champId, false, {
@@ -821,15 +991,14 @@ class OcrService {
     this.state.activeChampionId = champId;
     this.state.detectedCards = cards;
 
-    setTimeout(() => {
-      this._sendToOverlay({
-        cmd: 'show',
-        championName: comparison.champion?.name || '',
-        championWinRate: comparison.champion?.winRate || 0,
-        isPreview: true,
-        cards,
-      });
-    }, 350);
+    this._sendToOverlay({
+      cmd: 'show',
+      championName: comparison.champion?.name || '',
+      championWinRate: comparison.champion?.winRate || 0,
+      isPreview: true,
+      forceVisible: true,
+      cards,
+    });
 
     if (this.previewTimer) clearTimeout(this.previewTimer);
     this.previewTimer = setTimeout(() => {

@@ -24,7 +24,7 @@ interface OcrOverlayPanelProps {
   activeChampion: ChampionSummary | undefined;
   onStartAuto: () => Promise<void>;
   onStopAuto: () => Promise<void>;
-  onScanOnce: () => Promise<void>;
+  onScanOnce: () => Promise<string | void>;
   onTestPreview: () => Promise<void>;
   onClearOverlay: () => Promise<void>;
   onSyncToCompare: (champId: number, augIds: number[]) => void;
@@ -43,12 +43,13 @@ export function OcrOverlayPanel({
   const [busyAction, setBusyAction] = useState('');
   const [feedback, setFeedback] = useState('');
 
-  const runAction = async (key: string, fn: () => Promise<void>, okMsg?: string) => {
+  const runAction = async (key: string, fn: () => Promise<string | void>, okMsg?: string) => {
     setBusyAction(key);
     setFeedback('');
     try {
-      await fn();
-      if (okMsg) setFeedback(okMsg);
+      const msg = await fn();
+      if (typeof msg === 'string' && msg) setFeedback(msg);
+      else if (okMsg) setFeedback(okMsg);
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '操作失败');
     } finally {

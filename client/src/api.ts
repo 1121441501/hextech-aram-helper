@@ -124,6 +124,8 @@ export function stopOcrAuto(closeOverlay = true): Promise<OcrStatus> {
 export function scanOcrOnce(championId?: number | null): Promise<{
   detectedCards: OcrStatus['detectedCards'];
   elapsedMs?: number;
+  message?: string;
+  busy?: boolean;
   status: OcrStatus;
 }> {
   return requestJson('/api/ocr/scan-once', {

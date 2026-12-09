@@ -37,9 +37,18 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
+SW_SHOWNOACTIVATE = 4
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+def supports_exclude_from_capture():
+    try:
+        ver = sys.getwindowsversion()
+        return getattr(ver, "build", 0) >= 19041
+    except Exception:
+        return False
 
 WM_HOTKEY = 0x0312
 VK_F8 = 0x77
@@ -63,13 +72,15 @@ def emit(obj):
         pass
 
 
-def is_game_foreground():
-    """Return True only when the active foreground window belongs to the LoL game client."""
+def is_game_foreground(overlay_hwnd=0):
+    """Return True when the active foreground window belongs to the LoL game client (or our own overlay)."""
     try:
         user32 = ctypes.windll.user32
         hwnd = user32.GetForegroundWindow()
         if not hwnd:
             return False
+        if overlay_hwnd and hwnd == overlay_hwnd:
+            return True
 
         # 1. Check Win32 window class (works even when game runs elevated as Admin!)
         cls_buf = ctypes.create_unicode_buffer(256)
@@ -185,8 +196,11 @@ class HextechOverlay:
         self.active_payload = None
         self.last_render_key = None
         self.is_preview = False
+        self.force_visible = False
         self.is_visible = False
         self.fg_tick = 0
+        self.not_fg_streak = 0
+        self.current_bounds = None
 
         self.root = tk.Tk()
         self.root.overrideredirect(True)
@@ -195,12 +209,13 @@ class HextechOverlay:
         self.root.configure(bg=TRANSPARENT_COLOR)
 
         self.screen_w, self.screen_h = get_primary_screen_size(self.root)
-        self.root.geometry(f"{self.screen_w}x{self.screen_h}+0+0")
+        self.win_w, self.win_h = 320, 120
+        self.root.geometry(f"{self.win_w}x{self.win_h}+0+0")
 
         self.canvas = tk.Canvas(
             self.root,
-            width=self.screen_w,
-            height=self.screen_h,
+            width=self.win_w,
+            height=self.win_h,
             bg=TRANSPARENT_COLOR,
             highlightthickness=0,
             bd=0,
@@ -215,10 +230,19 @@ class HextechOverlay:
         start_hotkey_listener()
         emit({"ready": True, "screenW": self.screen_w, "screenH": self.screen_h})
 
+    def _get_hwnd(self):
+        try:
+            user32 = ctypes.windll.user32
+            return user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+        except Exception:
+            return 0
+
     def _apply_click_through(self):
         try:
             user32 = ctypes.windll.user32
-            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            hwnd = self._get_hwnd()
+            if not hwnd:
+                return
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             new_style = (
                 ex_style
@@ -238,8 +262,9 @@ class HextechOverlay:
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
-            # Exclude this overlay from desktop screen capture so OCR never reads our own badges!
-            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+            # Exclude this overlay from desktop screen capture on Win10 2004+ / Win11
+            if supports_exclude_from_capture():
+                user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         except Exception as e:
             emit({"warn": f"click-through setup failed: {e}"})
 
@@ -297,16 +322,41 @@ class HextechOverlay:
             self.active_payload = None
             self.last_render_key = None
             self.is_preview = False
+            self.force_visible = False
+            self.current_bounds = None
             self.canvas.delete("all")
         if self.is_visible:
             self.root.withdraw()
             self.is_visible = False
+            emit({"event": "bounds", "visible": False})
 
     def _show_window(self):
-        self.root.deiconify()
-        self.root.lift()
+        # Ensure WS_EX_NOACTIVATE is set BEFORE mapping so showing never steals focus from LoL
+        self._apply_click_through()
+        if not self.is_visible:
+            self.root.deiconify()
+        self.root.update_idletasks()
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self._get_hwnd()
+            if hwnd:
+                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                user32.SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+        except Exception:
+            pass
         self._apply_click_through()
         self.is_visible = True
+        self.not_fg_streak = 0
+        if self.current_bounds:
+            emit({"event": "bounds", "visible": True, "bounds": self.current_bounds})
 
     def _render_cards(self, payload):
         cards = payload.get("cards") or []
@@ -316,6 +366,7 @@ class HextechOverlay:
 
         # Compute stable render key so identical cards at near-identical positions never flicker or jump
         is_preview = bool(payload.get("isPreview"))
+        force_visible = bool(payload.get("forceVisible")) or is_preview
         champ_name = payload.get("championName") or ""
         card_ids_key = tuple(c.get("id") for c in cards)
 
@@ -327,8 +378,6 @@ class HextechOverlay:
             sw, sh = int(payload_sw), int(payload_sh)
         if sw != self.screen_w or sh != self.screen_h:
             self.screen_w, self.screen_h = sw, sh
-            self.root.geometry(f"{sw}x{sh}+0+0")
-            self.canvas.configure(width=sw, height=sh)
             self.last_render_key = None
 
         # Aspect-safe resolution scaling: 1080p=1.00, 2K(1440p)=1.33, 4K(2160p)=1.80
@@ -358,10 +407,10 @@ class HextechOverlay:
             raw_anchors.append((anchor_cx, anchor_y, card))
 
         uniform_anchor_y = min(a[1] for a in raw_anchors)
-        row_y1 = int(uniform_anchor_y - badge_h - px(22))
+        row_y1 = int(uniform_anchor_y - badge_h - px(28))
         if row_y1 < px(20):
             # Only flip below title if there truly isn't enough room above even without banner
-            if uniform_anchor_y < badge_h + px(24):
+            if uniform_anchor_y < badge_h + px(28):
                 row_y1 = int(uniform_anchor_y + px(48))
             else:
                 row_y1 = px(20)
@@ -380,6 +429,40 @@ class HextechOverlay:
             if placements[i][0] < prev_x + badge_w + gap_x:
                 placements[i][0] = min(sw - badge_w - margin, prev_x + badge_w + gap_x)
 
+        # Top banner geometry
+        banner_text = (
+            f"海克斯大乱斗助手 · 悬浮窗预览（{champ_name} · 10秒后自动隐藏，按 F10 立即关闭）"
+            if is_preview
+            else f"海克斯大乱斗助手 · {champ_name} 实时胜率识别（F8 手动扫 / F10 隐藏）"
+        )
+        banner_half_w = px(320) if is_preview else px(290)
+        banner_h = px(34)
+        bx1 = max(margin, int(sw / 2 - banner_half_w))
+        bx2 = min(sw - margin, int(sw / 2 + banner_half_w))
+        by1 = max(px(12), min(p[1] for p in placements) - px(48))
+        show_banner = by1 >= px(10)
+
+        # Compute tight bounding window rect so we ONLY occupy the strip above cards (never cover card titles!)
+        pad_x = px(14)
+        pad_top = px(10)
+        pad_bottom = px(3)
+        min_x = min(p[0] for p in placements)
+        max_x = max(p[0] + badge_w for p in placements)
+        min_y = min(p[1] - px(16) for p in placements)
+        max_y = max(p[1] + badge_h + px(11) for p in placements)
+        if show_banner:
+            min_x = min(min_x, bx1)
+            max_x = max(max_x, bx2)
+            min_y = min(min_y, by1)
+            max_y = max(max_y, by1 + banner_h)
+
+        win_x1 = max(0, int(min_x - pad_x))
+        win_y1 = max(0, int(min_y - pad_top))
+        win_x2 = min(sw, int(max_x + pad_x))
+        win_y2 = min(sh, int(max_y + pad_bottom))
+        win_w = max(100, win_x2 - win_x1)
+        win_h = max(80, win_y2 - win_y1)
+
         # Quantize positions proportional to resolution so tiny OCR pixel jitter won't trigger redraw
         grid = max(10, px(12))
         render_key = (
@@ -391,13 +474,25 @@ class HextechOverlay:
             tuple((p[0] // grid, p[1] // grid) for p in placements),
         )
         if self.last_render_key == render_key and self.active_payload is not None:
-            if (is_preview or is_game_foreground()) and not self.is_visible:
-                self._show_window()
+            self.force_visible = force_visible
+            self.is_preview = is_preview
+            if force_visible or is_game_foreground(self._get_hwnd()):
+                if not self.is_visible:
+                    self._show_window()
+                else:
+                    # Keep topmost Z-order refreshed without redrawing
+                    self._apply_click_through()
             return
 
         self.last_render_key = render_key
         self.active_payload = payload
         self.is_preview = is_preview
+        self.force_visible = force_visible
+        self.current_bounds = {"x1": win_x1, "y1": win_y1, "x2": win_x2, "y2": win_y2}
+
+        self.win_w, self.win_h = win_w, win_h
+        self.root.geometry(f"{win_w}x{win_h}+{win_x1}+{win_y1}")
+        self.canvas.configure(width=win_w, height=win_h)
         self.canvas.delete("all")
 
         # Negative Tk font sizes specify exact pixels (immune to Windows DPI double-scaling across 1080p/2K/4K)
@@ -412,30 +507,25 @@ class HextechOverlay:
 
         border_w = max(2, px(2))
 
-        # Top banner sized to fit its text cleanly
-        banner_text = (
-            f"海克斯大乱斗助手 · 悬浮窗预览（{champ_name} · 10秒后自动隐藏，按 F10 立即关闭）"
-            if self.is_preview
-            else f"海克斯大乱斗助手 · {champ_name} 实时胜率识别（F8 手动扫 / F10 隐藏）"
-        )
-        banner_half_w = px(320) if self.is_preview else px(290)
-        banner_h = px(34)
-        bx1 = max(margin, int(sw / 2 - banner_half_w))
-        bx2 = min(sw - margin, int(sw / 2 + banner_half_w))
-        by1 = max(px(12), min(p[1] for p in placements) - px(48))
-        if by1 >= px(10):
+        # Top banner (shifted into local tight-window coordinates)
+        if show_banner:
+            lbx1 = bx1 - win_x1
+            lbx2 = bx2 - win_x1
+            lby1 = by1 - win_y1
             self._draw_rounded_rect(
-                bx1, by1, bx2, by1 + banner_h, r=px(10), fill="#09101E", outline="#C8AA6E", width=1
+                lbx1, lby1, lbx2, lby1 + banner_h, r=px(10), fill="#09101E", outline="#C8AA6E", width=1
             )
             self.canvas.create_text(
-                (bx1 + bx2) // 2,
-                by1 + banner_h // 2,
+                (lbx1 + lbx2) // 2,
+                lby1 + banner_h // 2,
                 text=banner_text,
                 fill="#F0E6D2",
                 font=font_banner,
             )
 
-        for x1, y1, card in placements:
+        for abs_x1, abs_y1, card in placements:
+            x1 = abs_x1 - win_x1
+            y1 = abs_y1 - win_y1
             x2 = x1 + badge_w
             y2 = y1 + badge_h
             is_best = bool(card.get("isBest"))
@@ -566,8 +656,8 @@ class HextechOverlay:
                 outline="",
             )
 
-        # For real in-game detections, only display while the LoL game window is in the foreground
-        if self.is_preview or is_game_foreground():
+        # Display immediately for preview/manual scans, or when LoL game window is foreground
+        if self.force_visible or is_game_foreground(self._get_hwnd()):
             self._show_window()
         else:
             self._hide_window(clear_payload=False)
@@ -584,19 +674,29 @@ class HextechOverlay:
                     self._hide_window(clear_payload=True)
                 elif cmd == "show":
                     self._render_cards(msg)
+                elif cmd == "keepalive":
+                    if self.active_payload and (self.force_visible or is_game_foreground(self._get_hwnd())):
+                        if not self.is_visible:
+                            self._show_window()
+                        else:
+                            self._apply_click_through()
         except queue.Empty:
             pass
 
-        # Auto-hide/restore non-preview overlay within ~180ms when Alt-Tabbing out of or back into LoL
+        # Auto-hide/restore non-preview, non-forced overlay with debounce (~540ms) when Alt-Tabbing out of LoL
         self.fg_tick += 1
         if self.fg_tick >= 3:
             self.fg_tick = 0
-            if self.active_payload and not self.is_preview:
-                in_game = is_game_foreground()
-                if self.is_visible and not in_game:
-                    self._hide_window(clear_payload=False)
-                elif (not self.is_visible) and in_game:
-                    self._show_window()
+            if self.active_payload and not self.force_visible:
+                in_game = is_game_foreground(self._get_hwnd())
+                if in_game:
+                    self.not_fg_streak = 0
+                    if not self.is_visible:
+                        self._show_window()
+                else:
+                    self.not_fg_streak += 1
+                    if self.is_visible and self.not_fg_streak >= 3:
+                        self._hide_window(clear_payload=False)
 
         self.root.after(60, self._poll_commands)
 

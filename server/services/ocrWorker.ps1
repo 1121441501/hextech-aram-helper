@@ -1,4 +1,4 @@
-[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+﻿[Console]::InputEncoding = [System.Text.Encoding]::UTF8
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $OutputEncoding = [System.Text.Encoding]::UTF8
 
@@ -22,6 +22,15 @@ public class DpiHelper {
     public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+    [DllImport("user32.dll")]
+    public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool QueryFullProcessImageName(IntPtr hProcess, int dwFlags, StringBuilder lpExeName, ref int lpdwSize);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool CloseHandle(IntPtr hObject);
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
     public static void Enable() {
         try { SetProcessDpiAwareness(2); }
         catch {
@@ -38,6 +47,25 @@ public class DpiHelper {
         StringBuilder title = new StringBuilder(256);
         if (GetWindowText(hwnd, title, title.Capacity) > 0 && title.ToString().Contains("League of Legends (TM) Client")) {
             return true;
+        }
+        uint pid = 0;
+        GetWindowThreadProcessId(hwnd, out pid);
+        if (pid != 0) {
+            IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+            if (hProc != IntPtr.Zero) {
+                try {
+                    int size = 512;
+                    StringBuilder exe = new StringBuilder(size);
+                    if (QueryFullProcessImageName(hProc, 0, exe, ref size)) {
+                        string exeName = System.IO.Path.GetFileName(exe.ToString()).ToLowerInvariant();
+                        if (exeName == "league of legends.exe") {
+                            return true;
+                        }
+                    }
+                } finally {
+                    CloseHandle(hProc);
+                }
+            }
         }
         return false;
     }
@@ -185,12 +213,11 @@ while ($true) {
       $screenW = $bounds.Width
       $screenH = $bounds.Height
 
-      # Crop strictly to the central card-title band where LoL Hextech Augment cards appear
-      # Avoids bottom-left chat box (x < 34%, y > 52%), bottom HUD, and minimap
-      $cropX = [int]([math]::Floor($screenW * 0.12))
-      $cropY = [int]([math]::Floor($screenH * 0.16))
-      $cropW = [int]([math]::Floor($screenW * 0.76))
-      $cropH = [int]([math]::Floor($screenH * 0.52))
+      # Crop central band where LoL Hextech Augment cards appear (covers 16:9, 16:10, 21:9 & lower card titles)
+      $cropX = [int]([math]::Floor($screenW * 0.10))
+      $cropY = [int]([math]::Floor($screenH * 0.14))
+      $cropW = [int]([math]::Floor($screenW * 0.80))
+      $cropH = [int]([math]::Floor($screenH * 0.58))
 
       $bmp = New-Object System.Drawing.Bitmap($cropW, $cropH)
       try {

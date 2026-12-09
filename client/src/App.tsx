@@ -360,6 +360,7 @@ export default function App() {
               onScanOnce={async () => {
                 const res = await scanOcrOnce(activeOcrChampion?.id || selectedChampionId);
                 setOcr(res.status);
+                return res.message;
               }}
               onTestPreview={async () => {
                 const res = await testOcrOverlay(activeOcrChampion?.id || selectedChampionId, band);
