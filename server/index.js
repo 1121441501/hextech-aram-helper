@@ -17,6 +17,45 @@ const DISABLE_DESKTOP =
   process.env.NO_DESKTOP === '1' ||
   process.env.USE_BROWSER === '1';
 
+// Prevent EPIPE/EBADF crashes when running under GUI (no-console) subsystem and tee logs to app.log
+process.stdout?.on?.('error', () => {});
+process.stderr?.on?.('error', () => {});
+if (runtime.isSea && !process.stdout?.isTTY) {
+  try {
+    const logPath = path.join(runtime.dataDir, 'app.log');
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > 1024 * 1024) {
+      fs.writeFileSync(logPath, '', 'utf8');
+    }
+    const appendLog = (level, args) => {
+      try {
+        const line = `[${new Date().toISOString()}] [${level}] ${args
+          .map((a) => (typeof a === 'string' ? a : JSON.stringify(a)))
+          .join(' ')}\n`;
+        fs.appendFileSync(logPath, line, 'utf8');
+      } catch {
+        // ignore log write failures
+      }
+    };
+    const origLog = console.log.bind(console);
+    const origWarn = console.warn.bind(console);
+    const origErr = console.error.bind(console);
+    console.log = (...args) => {
+      appendLog('INFO', args);
+      try { origLog(...args); } catch {}
+    };
+    console.warn = (...args) => {
+      appendLog('WARN', args);
+      try { origWarn(...args); } catch {}
+    };
+    console.error = (...args) => {
+      appendLog('ERROR', args);
+      try { origErr(...args); } catch {}
+    };
+  } catch {
+    // ignore logging setup failures
+  }
+}
+
 let desktopProc = null;
 let desktopReady = false;
 let shuttingDown = false;

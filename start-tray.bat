@@ -1,5 +1,4 @@
 @echo off
-chcp 65001 >nul
-title 海克斯大乱斗助手（托盘静默模式）
 cd /d "%~dp0"
-node server/index.js --tray
+powershell -NoProfile -WindowStyle Hidden -Command "Start-Process -FilePath 'node' -ArgumentList 'server/index.js','--tray' -WorkingDirectory '%~dp0' -WindowStyle Hidden"
+exit /b 0

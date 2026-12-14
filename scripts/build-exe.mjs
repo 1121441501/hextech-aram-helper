@@ -42,6 +42,40 @@ function walkFiles(dir, base = dir) {
   return out;
 }
 
+function needsRebuild(targetFile, sourceFiles) {
+  if (!fs.existsSync(targetFile)) return true;
+  const targetMtime = fs.statSync(targetFile).mtimeMs;
+  for (const src of sourceFiles) {
+    if (fs.existsSync(src) && fs.statSync(src).mtimeMs > targetMtime) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Patch Windows PE Optional Header Subsystem from CUI (3 = Console) to GUI (2 = Windowless),
+ * so double-clicking the packaged .exe runs the backend silently in the background with ZERO console window.
+ */
+function patchExeToGuiSubsystem(exePath) {
+  const buf = fs.readFileSync(exePath);
+  const peOffset = buf.readUInt32LE(0x3c);
+  if (buf.toString('ascii', peOffset, peOffset + 4) !== 'PE\0\0') {
+    throw new Error('Invalid PE header while patching GUI subsystem');
+  }
+  const optOffset = peOffset + 24;
+  const magic = buf.readUInt16LE(optOffset);
+  if (magic !== 0x020b && magic !== 0x010b) {
+    throw new Error(`Unsupported PE Optional Header magic: 0x${magic.toString(16)}`);
+  }
+  const subsysOffset = optOffset + 68;
+  const oldSubsys = buf.readUInt16LE(subsysOffset);
+  buf.writeUInt16LE(2, subsysOffset); // IMAGE_SUBSYSTEM_WINDOWS_GUI
+  buf.writeUInt32LE(0, optOffset + 64); // Clear PE CheckSum (ignored for user-mode EXEs)
+  fs.writeFileSync(exePath, buf);
+  console.log(`Patched PE Subsystem: ${oldSubsys} (Console) -> 2 (GUI/No-Console)`);
+}
+
 fs.mkdirSync(BUILD_DIR, { recursive: true });
 fs.mkdirSync(RELEASE_DIR, { recursive: true });
 
@@ -51,8 +85,8 @@ if (!fs.existsSync(path.join(CLIENT_DIST, 'index.html'))) {
   run('npm.cmd', ['run', 'build']);
 }
 
-// 2. Build overlay.exe if not already built
-if (!fs.existsSync(OVERLAY_EXE)) {
+// 2. Build overlay.exe if missing or overlay.py changed
+if (needsRebuild(OVERLAY_EXE, [path.join(ROOT, 'overlay', 'overlay.py')])) {
   console.log('=== Step 2: Building standalone overlay.exe ===');
   const pyiWork = path.join(BUILD_DIR, 'pyi-work');
   fs.mkdirSync(pyiWork, { recursive: true });
@@ -90,7 +124,7 @@ if (!fs.existsSync(OVERLAY_EXE)) {
 }
 
 // 2b. Build standalone native desktop window + system tray exe (WebView2 + pystray)
-if (!fs.existsSync(DESKTOP_EXE)) {
+if (needsRebuild(DESKTOP_EXE, [path.join(ROOT, 'desktop', 'desktop_app.py')])) {
   console.log('=== Step 2b: Building standalone desktop.exe (WebView2 + Tray) ===');
   const pyiDesktopWork = path.join(BUILD_DIR, 'pyi-desktop-work');
   fs.mkdirSync(pyiDesktopWork, { recursive: true });
@@ -227,6 +261,10 @@ run('npx.cmd', [
   '--sentinel-fuse',
   'NODE_SEA_FUSE_fce680ab2cc467b6e072b8b5df1996b2',
 ]);
+
+// 6b. Switch PE Subsystem to Windows GUI (2) so the EXE runs silently in background without a console window
+console.log('=== Step 6b: Patching EXE to GUI subsystem (hide console window) ===');
+patchExeToGuiSubsystem(stagingExe);
 
 // 7. Copy final release EXE
 const finalExe = path.join(RELEASE_DIR, '海克斯大乱斗助手.exe');
