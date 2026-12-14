@@ -105,9 +105,11 @@ if (-not $lang) {
 }
 
 $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
+$script:frameCount = 0
 
 function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$offsetY, [int]$screenW, [int]$screenH) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $script:frameCount++
 
   # Keep 1080p crops native 1:1; fast-downscale 2K/4K crops to 1600px wide (~5x faster WinRT OCR)
   $workBmp = $bmp
@@ -139,35 +141,47 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
     if ($ownsWorkBmp) { $workBmp.Dispose() }
   }
 
-  $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
-  $writer = New-Object Windows.Storage.Streams.DataWriter($ras.GetOutputStreamAt(0))
-  $writer.WriteBytes($bytes)
-  $writer.StoreAsync().GetResults() | Out-Null
-  $writer.DetachStream() | Out-Null
-  $ras.Seek(0)
-
-  $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
-  $softBmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
-  $result = Await-WinRT ($ocrEngine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
-  $sw.Stop()
-
+  $ras = $null
+  $outStream = $null
+  $writer = $null
+  $softBmp = $null
   $wordsList = New-Object System.Collections.ArrayList
-  foreach ($line in $result.Lines) {
-    $wArr = @($line.Words)
-    foreach ($w in $wArr) {
-      $r = $w.BoundingRect
-      [void]$wordsList.Add(@{
-        t = $w.Text
-        x = [int]([math]::Round($r.X * $invScale) + $offsetX)
-        y = [int]([math]::Round($r.Y * $invScale) + $offsetY)
-        w = [int][math]::Round($r.Width * $invScale)
-        h = [int][math]::Round($r.Height * $invScale)
-      })
+  try {
+    $ras = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    $outStream = $ras.GetOutputStreamAt(0)
+    $writer = New-Object Windows.Storage.Streams.DataWriter($outStream)
+    $writer.WriteBytes($bytes)
+    $writer.StoreAsync().GetResults() | Out-Null
+    $writer.DetachStream() | Out-Null
+    $ras.Seek(0)
+
+    $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $softBmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $result = Await-WinRT ($ocrEngine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
+    $sw.Stop()
+
+    foreach ($line in $result.Lines) {
+      $wArr = @($line.Words)
+      foreach ($w in $wArr) {
+        $r = $w.BoundingRect
+        [void]$wordsList.Add(@{
+          t = $w.Text
+          x = [int]([math]::Round($r.X * $invScale) + $offsetX)
+          y = [int]([math]::Round($r.Y * $invScale) + $offsetY)
+          w = [int][math]::Round($r.Width * $invScale)
+          h = [int][math]::Round($r.Height * $invScale)
+        })
+      }
+    }
+  } finally {
+    if ($null -ne $softBmp) { try { $softBmp.Dispose() } catch {} }
+    if ($null -ne $writer) { try { $writer.Dispose() } catch {} }
+    if ($null -ne $outStream) { try { $outStream.Dispose() } catch {} }
+    if ($null -ne $ras) { try { $ras.Dispose() } catch {} }
+    if ($script:frameCount % 60 -eq 0) {
+      [System.GC]::Collect(1, [System.GCCollectionMode]::Optimized)
     }
   }
-
-  $softBmp.Dispose()
-  $ras.Dispose()
 
   return @{
     ok = $true
@@ -213,11 +227,11 @@ while ($true) {
       $screenW = $bounds.Width
       $screenH = $bounds.Height
 
-      # Crop central band where LoL Hextech Augment cards appear (covers 16:9, 16:10, 21:9 & lower card titles)
-      $cropX = [int]([math]::Floor($screenW * 0.10))
-      $cropY = [int]([math]::Floor($screenH * 0.14))
-      $cropW = [int]([math]::Floor($screenW * 0.80))
-      $cropH = [int]([math]::Floor($screenH * 0.58))
+      # Crop wide central band to cover both 3-card normal rounds and 4-card Jhin encounter (x: 4%..96%, y: 12%..74%)
+      $cropX = [int]([math]::Floor($screenW * 0.04))
+      $cropY = [int]([math]::Floor($screenH * 0.12))
+      $cropW = [int]([math]::Floor($screenW * 0.92))
+      $cropH = [int]([math]::Floor($screenH * 0.62))
 
       $bmp = New-Object System.Drawing.Bitmap($cropW, $cropH)
       try {

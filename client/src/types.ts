@@ -281,6 +281,8 @@ export interface OcrDetectedCard {
 export interface OcrStatus {
   autoRunning: boolean;
   overlayRunning: boolean;
+  champSelectOverlayEnabled?: boolean;
+  champSelectOverlayVisible?: boolean;
   workerReady: boolean;
   ocrLang: string;
   lastScanAt: string | null;

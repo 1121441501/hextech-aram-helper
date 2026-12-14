@@ -33,6 +33,7 @@ WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
 
 HWND_TOPMOST = -1
+HWND_NOTOPMOST = -2
 SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
@@ -113,6 +114,87 @@ def is_game_foreground(overlay_hwnd=0):
     except Exception:
         pass
     return False
+
+
+def _get_hwnd_exe_name(hwnd):
+    try:
+        user32 = ctypes.windll.user32
+        pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value:
+            kernel32 = ctypes.windll.kernel32
+            hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid.value)
+            if hproc:
+                try:
+                    size = wintypes.DWORD(512)
+                    exe_buf = ctypes.create_unicode_buffer(512)
+                    if kernel32.QueryFullProcessImageNameW(hproc, 0, exe_buf, ctypes.byref(size)):
+                        return os.path.basename(exe_buf.value).lower()
+                finally:
+                    kernel32.CloseHandle(hproc)
+    except Exception:
+        pass
+    return ""
+
+
+def is_lol_client_hwnd(hwnd):
+    if not hwnd:
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        cls_buf = ctypes.create_unicode_buffer(256)
+        if user32.GetClassNameW(hwnd, cls_buf, 256) > 0:
+            if cls_buf.value == "RCLIENT":
+                return True
+            if cls_buf.value == "RiotWindowClass":
+                return False
+        exe_name = _get_hwnd_exe_name(hwnd)
+        if exe_name == "leagueclientux.exe":
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def is_lol_client_foreground(overlay_hwnd=0):
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.GetForegroundWindow()
+        if not hwnd:
+            return False
+        if overlay_hwnd and hwnd == overlay_hwnd:
+            return True
+        return is_lol_client_hwnd(hwnd)
+    except Exception:
+        return False
+
+
+def find_lol_client_rect():
+    """Return (left, top, right, bottom) of visible LoL Lobby/ChampSelect client window, or None."""
+    try:
+        user32 = ctypes.windll.user32
+        hwnd = user32.FindWindowW("RCLIENT", None)
+        if hwnd and user32.IsWindowVisible(hwnd) and not user32.IsIconic(hwnd):
+            rect = wintypes.RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                if (rect.right - rect.left) >= 600 and (rect.bottom - rect.top) >= 400:
+                    return (rect.left, rect.top, rect.right, rect.bottom)
+    except Exception:
+        pass
+    return None
+
+
+def tier_colors(tier):
+    t = str(tier or "").upper()
+    if t == "OP":
+        return ("#F5C518", "#070B14")
+    if t == "T1":
+        return ("#0AC8B9", "#070B14")
+    if t == "T2":
+        return ("#38BDF8", "#070B14")
+    if t == "T3":
+        return ("#475569", "#F1F5F9")
+    return ("#991B1B", "#FECACA")
 
 
 def fmt_pct(v, digits=2):
@@ -226,6 +308,34 @@ class HextechOverlay:
         self._apply_click_through()
         self.root.withdraw()
 
+        # Independent ChampSelect Tier Overlay window (click-through, follows LoL client)
+        self.cs_payload = None
+        self.cs_render_key = None
+        self.cs_is_preview = False
+        self.cs_force_visible = False
+        self.cs_is_visible = False
+        self.cs_not_fg_streak = 0
+        self.cs_win_w, self.cs_win_h = 320, 420
+
+        self.cs_win = tk.Toplevel(self.root)
+        self.cs_win.overrideredirect(True)
+        self.cs_win.attributes("-topmost", True)
+        self.cs_win.attributes("-transparentcolor", TRANSPARENT_COLOR)
+        self.cs_win.configure(bg=TRANSPARENT_COLOR)
+        self.cs_win.geometry(f"{self.cs_win_w}x{self.cs_win_h}+0+0")
+        self.cs_canvas = tk.Canvas(
+            self.cs_win,
+            width=self.cs_win_w,
+            height=self.cs_win_h,
+            bg=TRANSPARENT_COLOR,
+            highlightthickness=0,
+            bd=0,
+        )
+        self.cs_canvas.pack(fill="both", expand=True)
+        self.cs_win.update_idletasks()
+        self._apply_click_through_to(self._get_cs_hwnd(), exclude_capture=False)
+        self.cs_win.withdraw()
+
         self._start_stdin_reader()
         start_hotkey_listener()
         emit({"ready": True, "screenW": self.screen_w, "screenH": self.screen_h})
@@ -237,12 +347,18 @@ class HextechOverlay:
         except Exception:
             return 0
 
-    def _apply_click_through(self):
+    def _get_cs_hwnd(self):
         try:
             user32 = ctypes.windll.user32
-            hwnd = self._get_hwnd()
+            return user32.GetParent(self.cs_win.winfo_id()) or self.cs_win.winfo_id()
+        except Exception:
+            return 0
+
+    def _apply_click_through_to(self, hwnd, exclude_capture=True, reassert_topmost=False):
+        try:
             if not hwnd:
                 return
+            user32 = ctypes.windll.user32
             ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
             new_style = (
                 ex_style
@@ -253,6 +369,16 @@ class HextechOverlay:
                 | WS_EX_TOOLWINDOW
             )
             user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
+            if reassert_topmost:
+                user32.SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                )
             user32.SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -262,11 +388,18 @@ class HextechOverlay:
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
-            # Exclude this overlay from desktop screen capture on Win10 2004+ / Win11
-            if supports_exclude_from_capture():
+            # Exclude in-game augment overlay from desktop screen capture on Win10 2004+ / Win11
+            if exclude_capture and supports_exclude_from_capture():
                 user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         except Exception as e:
             emit({"warn": f"click-through setup failed: {e}"})
+
+    def _apply_click_through(self, reassert_topmost=False):
+        self._apply_click_through_to(
+            self._get_hwnd(),
+            exclude_capture=True,
+            reassert_topmost=reassert_topmost,
+        )
 
     def _start_stdin_reader(self):
         def reader():
@@ -300,7 +433,7 @@ class HextechOverlay:
         t = threading.Thread(target=reader, daemon=True)
         t.start()
 
-    def _draw_rounded_rect(self, x1, y1, x2, y2, r=12, **kwargs):
+    def _draw_rounded_rect_on(self, canvas, x1, y1, x2, y2, r=12, **kwargs):
         points = [
             x1 + r, y1,
             x2 - r, y1,
@@ -315,7 +448,10 @@ class HextechOverlay:
             x1, y1 + r,
             x1, y1,
         ]
-        return self.canvas.create_polygon(points, smooth=True, **kwargs)
+        return canvas.create_polygon(points, smooth=True, **kwargs)
+
+    def _draw_rounded_rect(self, x1, y1, x2, y2, r=12, **kwargs):
+        return self._draw_rounded_rect_on(self.canvas, x1, y1, x2, y2, r=r, **kwargs)
 
     def _hide_window(self, clear_payload=False):
         if clear_payload:
@@ -330,9 +466,9 @@ class HextechOverlay:
             self.is_visible = False
             emit({"event": "bounds", "visible": False})
 
-    def _show_window(self):
+    def _show_window(self, reassert_topmost=False):
         # Ensure WS_EX_NOACTIVATE is set BEFORE mapping so showing never steals focus from LoL
-        self._apply_click_through()
+        self._apply_click_through(reassert_topmost=reassert_topmost)
         if not self.is_visible:
             self.root.deiconify()
         self.root.update_idletasks()
@@ -341,6 +477,16 @@ class HextechOverlay:
             hwnd = self._get_hwnd()
             if hwnd:
                 user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                if reassert_topmost:
+                    user32.SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
                 user32.SetWindowPos(
                     hwnd,
                     HWND_TOPMOST,
@@ -352,7 +498,7 @@ class HextechOverlay:
                 )
         except Exception:
             pass
-        self._apply_click_through()
+        self._apply_click_through(reassert_topmost=False)
         self.is_visible = True
         self.not_fg_streak = 0
         if self.current_bounds:
@@ -367,6 +513,7 @@ class HextechOverlay:
         # Compute stable render key so identical cards at near-identical positions never flicker or jump
         is_preview = bool(payload.get("isPreview"))
         force_visible = bool(payload.get("forceVisible")) or is_preview
+        force_redraw = bool(payload.get("forceRedraw"))
         champ_name = payload.get("championName") or ""
         card_ids_key = tuple(c.get("id") for c in cards)
 
@@ -385,9 +532,11 @@ class HextechOverlay:
         def px(val):
             return int(round(val * scale))
 
-        badge_w = px(276)
+        # Slightly tighter badge width for 4-card Jhin encounter so all 4 badges fit crisply side-by-side
+        is_four_cards = len(cards) >= 4
+        badge_w = px(250) if is_four_cards else px(276)
         badge_h = px(132)
-        gap_x = px(16)
+        gap_x = px(12) if is_four_cards else px(16)
         margin = px(16)
 
         # Compute uniform row anchor Y so all 3 badges align on a crisp, steady horizontal line
@@ -473,15 +622,15 @@ class HextechOverlay:
             sh,
             tuple((p[0] // grid, p[1] // grid) for p in placements),
         )
-        if self.last_render_key == render_key and self.active_payload is not None:
+        if (not force_redraw) and self.last_render_key == render_key and self.active_payload is not None:
             self.force_visible = force_visible
             self.is_preview = is_preview
             if force_visible or is_game_foreground(self._get_hwnd()):
                 if not self.is_visible:
-                    self._show_window()
+                    self._show_window(reassert_topmost=True)
                 else:
                     # Keep topmost Z-order refreshed without redrawing
-                    self._apply_click_through()
+                    self._apply_click_through(reassert_topmost=False)
             return
 
         self.last_render_key = render_key
@@ -658,9 +807,269 @@ class HextechOverlay:
 
         # Display immediately for preview/manual scans, or when LoL game window is foreground
         if self.force_visible or is_game_foreground(self._get_hwnd()):
-            self._show_window()
+            self._show_window(reassert_topmost=force_redraw)
         else:
             self._hide_window(clear_payload=False)
+
+    # --- ChampSelect Champion Tier Floating Overlay ---
+    def _hide_champ_select(self, clear_payload=False):
+        if clear_payload:
+            self.cs_payload = None
+            self.cs_render_key = None
+            self.cs_is_preview = False
+            self.cs_force_visible = False
+            self.cs_canvas.delete("all")
+        if self.cs_is_visible:
+            self.cs_win.withdraw()
+            self.cs_is_visible = False
+
+    def _show_champ_select(self, reassert_topmost=False):
+        hwnd = self._get_cs_hwnd()
+        self._apply_click_through_to(hwnd, exclude_capture=False, reassert_topmost=reassert_topmost)
+        if not self.cs_is_visible:
+            self.cs_win.deiconify()
+        self.cs_win.update_idletasks()
+        try:
+            user32 = ctypes.windll.user32
+            hwnd = self._get_cs_hwnd()
+            if hwnd:
+                user32.ShowWindow(hwnd, SW_SHOWNOACTIVATE)
+                if reassert_topmost:
+                    user32.SetWindowPos(
+                        hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    )
+                user32.SetWindowPos(
+                    hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+        except Exception:
+            pass
+        self._apply_click_through_to(self._get_cs_hwnd(), exclude_capture=False, reassert_topmost=False)
+        self.cs_is_visible = True
+        self.cs_not_fg_streak = 0
+
+    def _render_champ_select(self, payload):
+        my_champ = payload.get("myChampion")
+        bench = payload.get("benchChampions") or []
+        team = payload.get("teamChampions") or []
+        if not my_champ and not bench and not team:
+            self._hide_champ_select(clear_payload=True)
+            return
+
+        is_preview = bool(payload.get("isPreview"))
+        force_visible = bool(payload.get("forceVisible")) or is_preview
+        band_label = payload.get("bandLabel") or "全体"
+        patch = payload.get("patch") or "16.23"
+
+        sw, sh = get_primary_screen_size(self.root)
+        scale = max(0.85, min(1.55, min(sw / 1920.0, sh / 1080.0)))
+        def px(val):
+            return int(round(val * scale))
+
+        panel_w = px(316)
+        pad = px(12)
+        header_h = px(38)
+        my_card_h = px(92) if my_champ else 0
+        row_h = px(28)
+        sec_title_h = px(24)
+        footer_h = px(24)
+
+        bench_show = bench[:8]
+        team_show = team[:5]
+
+        total_h = pad + header_h + px(8)
+        if my_champ:
+            total_h += my_card_h + px(10)
+        if bench_show:
+            total_h += sec_title_h + len(bench_show) * row_h + px(10)
+        if team_show:
+            total_h += sec_title_h + len(team_show) * row_h + px(8)
+        total_h += footer_h + pad
+        total_h = min(sh - px(32), max(px(140), total_h))
+
+        # Anchor neatly beside the right edge of the LoL client window (or top-right of screen if not found)
+        client_rect = None if is_preview else find_lol_client_rect()
+        if client_rect:
+            cl_l, cl_t, cl_r, cl_b = client_rect
+            if cl_r + px(12) + panel_w <= sw - px(8):
+                win_x = cl_r + px(12)
+            else:
+                win_x = max(px(12), cl_r - panel_w - px(14))
+            win_y = max(px(16), min(sh - total_h - px(16), cl_t + px(44)))
+        else:
+            win_x = max(px(16), sw - panel_w - px(24))
+            win_y = px(76)
+
+        render_key = (
+            is_preview,
+            band_label,
+            patch,
+            my_champ.get("id") if my_champ else None,
+            tuple(b.get("id") for b in bench_show),
+            tuple(t.get("id") for t in team_show),
+            win_x // 16,
+            win_y // 16,
+        )
+        if self.cs_render_key == render_key and self.cs_payload is not None:
+            self.cs_force_visible = force_visible
+            self.cs_is_preview = is_preview
+            if force_visible or is_lol_client_foreground(self._get_cs_hwnd()):
+                if not self.cs_is_visible:
+                    self._show_champ_select(reassert_topmost=True)
+            return
+
+        self.cs_render_key = render_key
+        self.cs_payload = payload
+        self.cs_is_preview = is_preview
+        self.cs_force_visible = force_visible
+        self.cs_win_w, self.cs_win_h = panel_w, total_h
+        self.cs_win.geometry(f"{panel_w}x{total_h}+{win_x}+{win_y}")
+        self.cs_canvas.configure(width=panel_w, height=total_h)
+        self.cs_canvas.delete("all")
+
+        c = self.cs_canvas
+        # Outer panel card
+        self._draw_rounded_rect_on(
+            c, 2, 2, panel_w - 2, total_h - 2, r=px(14),
+            fill="#080F1D", outline="#C8AA6E", width=max(2, px(2))
+        )
+
+        f_hdr = ("Microsoft YaHei UI", -px(13), "bold")
+        f_sub = ("Microsoft YaHei UI", -px(11))
+        f_sec = ("Microsoft YaHei UI", -px(11), "bold")
+        f_tier = ("Segoe UI", -px(11), "bold")
+        f_tier_lg = ("Segoe UI", -px(13), "bold")
+        f_name = ("Microsoft YaHei UI", -px(12), "bold")
+        f_name_lg = ("Microsoft YaHei UI", -px(16), "bold")
+        f_wr = ("Segoe UI", -px(13), "bold")
+        f_wr_lg = ("Segoe UI", -px(24), "bold")
+        f_tag = ("Microsoft YaHei UI", -px(10), "bold")
+
+        y = pad
+        # Header bar
+        self._draw_rounded_rect_on(
+            c, pad, y, panel_w - pad, y + header_h, r=px(9),
+            fill="#0F1C30", outline="#1E3A5F", width=1
+        )
+        hdr_title = (
+            f"选人 T 度预览 · 国服{band_label}"
+            if is_preview
+            else f"海克斯选人 T 度 · 国服{band_label}"
+        )
+        c.create_text(pad + px(10), y + header_h // 2, anchor="w", text=hdr_title, fill="#F0E6D2", font=f_hdr)
+        c.create_text(panel_w - pad - px(10), y + header_h // 2, anchor="e", text=f"v{patch}", fill="#C8AA6E", font=f_sub)
+        y += header_h + px(8)
+
+        # Section 1: My current champion card
+        if my_champ:
+            my_tier = my_champ.get("tier") or "T2"
+            t_bg, t_fg = tier_colors(my_tier)
+            my_wr = my_champ.get("winRate") or 0
+            my_rank = my_champ.get("rank") or 0
+            my_name = my_champ.get("name") or ""
+            top_augs = my_champ.get("topAugs") or []
+
+            self._draw_rounded_rect_on(
+                c, pad, y, panel_w - pad, y + my_card_h, r=px(10),
+                fill="#0D2230", outline="#0AC8B9", width=max(1, px(2))
+            )
+            c.create_text(pad + px(10), y + px(14), anchor="w", text="当前英雄", fill="#0AC8B9", font=f_sec)
+            c.create_text(panel_w - pad - px(10), y + px(14), anchor="e", text=f"全英雄 #{my_rank}", fill="#94A3B8", font=f_sub)
+
+            # Tier pill
+            bx1 = pad + px(10)
+            by1 = y + px(28)
+            bx2 = bx1 + px(38)
+            by2 = by1 + px(24)
+            self._draw_rounded_rect_on(c, bx1, by1, bx2, by2, r=px(6), fill=t_bg, outline="")
+            c.create_text((bx1 + bx2) // 2, (by1 + by2) // 2, text=my_tier, fill=t_fg, font=f_tier_lg)
+
+            # Champion name & big winrate
+            short_my = my_name if len(my_name) <= 6 else my_name[:6] + "…"
+            c.create_text(bx2 + px(8), y + px(40), anchor="w", text=short_my, fill="#F0E6D2", font=f_name_lg)
+            c.create_text(
+                panel_w - pad - px(10), y + px(40), anchor="e",
+                text=fmt_pct(my_wr), fill=winrate_color(my_wr, my_tier in ("OP", "T1")), font=f_wr_lg
+            )
+
+            # Best augment hint line
+            hint = ("推荐海克斯: " + " · ".join(top_augs[:2])) if top_augs else "进入局内后将自动识别海克斯胜率"
+            if len(hint) > 23:
+                hint = hint[:23] + "…"
+            c.create_text(pad + px(10), y + my_card_h - px(14), anchor="w", text=hint, fill="#C8AA6E", font=f_sub)
+            y += my_card_h + px(10)
+
+        # Helper to draw a compact champion tier row
+        def draw_row(item, ry, show_swap=False):
+            tier = item.get("tier") or "T3"
+            t_bg, t_fg = tier_colors(tier)
+            wr = item.get("winRate") or 0
+            nm = item.get("name") or ""
+            is_me = bool(item.get("isMe"))
+            better = bool(item.get("betterThanMine")) and show_swap
+            diff = item.get("diff") or 0
+
+            row_bg = "#102826" if better else ("#122036" if is_me else "#0C1526")
+            row_bd = "#34D399" if better else ("#0AC8B9" if is_me else "#1E293B")
+            self._draw_rounded_rect_on(
+                c, pad, ry + 1, panel_w - pad, ry + row_h - 2, r=px(6),
+                fill=row_bg, outline=row_bd, width=1
+            )
+            # Tier badge
+            tx1 = pad + px(6)
+            tx2 = tx1 + px(30)
+            ty1 = ry + px(4)
+            ty2 = ry + row_h - px(5)
+            self._draw_rounded_rect_on(c, tx1, ty1, tx2, ty2, r=px(4), fill=t_bg, outline="")
+            c.create_text((tx1 + tx2) // 2, (ty1 + ty2) // 2, text=tier, fill=t_fg, font=f_tier)
+
+            # Name
+            label = f"{nm} (我)" if is_me else nm
+            if len(label) > 8:
+                label = label[:8] + "…"
+            c.create_text(tx2 + px(7), ry + row_h // 2, anchor="w", text=label, fill="#F0E6D2", font=f_name)
+
+            # Swap upgrade hint if bench champ beats current champ
+            if better:
+                c.create_text(
+                    panel_w - pad - px(68), ry + row_h // 2, anchor="e",
+                    text=f"↑换 +{diff * 100:.1f}%", fill="#34D399", font=f_tag
+                )
+
+            # Winrate
+            c.create_text(
+                panel_w - pad - px(8), ry + row_h // 2, anchor="e",
+                text=fmt_pct(wr), fill=winrate_color(wr, better or tier == "OP"), font=f_wr
+            )
+
+        # Section 2: Bench champions sorted by win rate
+        if bench_show:
+            c.create_text(pad + px(2), y + sec_title_h // 2, anchor="w", text="备选骰子池（按胜率排序）", fill="#C8AA6E", font=f_sec)
+            c.create_text(panel_w - pad - px(2), y + sec_title_h // 2, anchor="e", text=f"{len(bench)} 个可用", fill="#64748B", font=f_sub)
+            y += sec_title_h
+            for item in bench_show:
+                draw_row(item, y, show_swap=True)
+                y += row_h
+            y += px(8)
+
+        # Section 3: Team champions
+        if team_show:
+            c.create_text(pad + px(2), y + sec_title_h // 2, anchor="w", text="我方阵容 T 度", fill="#94A3B8", font=f_sec)
+            y += sec_title_h
+            for item in team_show:
+                draw_row(item, y, show_swap=False)
+                y += row_h
+            y += px(6)
+
+        # Footer
+        foot_txt = "10秒预览 · 按 F10 立即关闭" if is_preview else "自动跟随选人客户端 · 按 F10 隐藏"
+        c.create_text(panel_w // 2, total_h - pad - footer_h // 2 + px(2), text=foot_txt, fill="#64748B", font=f_sub)
+
+        if self.cs_force_visible or is_lol_client_foreground(self._get_cs_hwnd()):
+            self._show_champ_select(reassert_topmost=True)
+        else:
+            self._hide_champ_select(clear_payload=False)
 
     def _poll_commands(self):
         try:
@@ -677,13 +1086,17 @@ class HextechOverlay:
                 elif cmd == "keepalive":
                     if self.active_payload and (self.force_visible or is_game_foreground(self._get_hwnd())):
                         if not self.is_visible:
-                            self._show_window()
+                            self._show_window(reassert_topmost=True)
                         else:
-                            self._apply_click_through()
+                            self._apply_click_through(reassert_topmost=False)
+                elif cmd == "show_champ_select":
+                    self._render_champ_select(msg)
+                elif cmd == "hide_champ_select":
+                    self._hide_champ_select(clear_payload=True)
         except queue.Empty:
             pass
 
-        # Auto-hide/restore non-preview, non-forced overlay with debounce (~540ms) when Alt-Tabbing out of LoL
+        # Auto-hide/restore overlays with debounce (~540ms) when Alt-Tabbing out of LoL game / client
         self.fg_tick += 1
         if self.fg_tick >= 3:
             self.fg_tick = 0
@@ -692,11 +1105,22 @@ class HextechOverlay:
                 if in_game:
                     self.not_fg_streak = 0
                     if not self.is_visible:
-                        self._show_window()
+                        self._show_window(reassert_topmost=True)
                 else:
                     self.not_fg_streak += 1
                     if self.is_visible and self.not_fg_streak >= 3:
                         self._hide_window(clear_payload=False)
+
+            if self.cs_payload and not self.cs_force_visible:
+                in_client = is_lol_client_foreground(self._get_cs_hwnd())
+                if in_client:
+                    self.cs_not_fg_streak = 0
+                    if not self.cs_is_visible:
+                        self._show_champ_select(reassert_topmost=True)
+                else:
+                    self.cs_not_fg_streak += 1
+                    if self.cs_is_visible and self.cs_not_fg_streak >= 3:
+                        self._hide_champ_select(clear_payload=False)
 
         self.root.after(60, self._poll_commands)
 

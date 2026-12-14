@@ -142,14 +142,32 @@ function sliceSpanBox(span, startIdx, length) {
 const CHAT_LINE_PATTERN =
   /(\d{1,2}\s*[:：]\s*\d{2}|\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）|所有人|队伍|标记了|选择了|正在路上|请求协助|信号|敌方不见|准备就绪|冷却中|存活|阵亡)/;
 
+const AUGMENT_PICKER_UI_PATTERN =
+  /(强化符文|选择强化|选择一项|重新随机|刷新|重随|棱彩阶|黄金阶|白银阶|隐藏界面|显示界面)/;
+
 function isChatZoneBox(box, screenW, screenH) {
   if (!box || !screenW || !screenH) return false;
   const cx = box.x + box.w / 2;
   const cy = box.y + box.h / 2;
-  // Standard LoL chat area sits at far bottom-left; avoid clipping leftmost augment card (cx ~26-34%, cy ~48-58%)
-  if (cx < screenW * 0.24 && cy > screenH * 0.62) return true;
+  // Exclude far bottom-left chat box while preserving all 4 horizontal Jhin cards (x: 4%..96%)
+  if (cx < screenW * 0.22 && cy > screenH * 0.64) return true;
   if (cy < screenH * 0.12 || cy > screenH * 0.74) return true;
-  if (cx < screenW * 0.08 || cx > screenW * 0.92) return true;
+  if (cx < screenW * 0.04 || cx > screenW * 0.96) return true;
+  return false;
+}
+
+function hasAugmentPickerUi(spans, screenW, screenH, excludeBounds = null) {
+  if (!Array.isArray(spans) || spans.length === 0) return false;
+  for (const span of spans) {
+    if (!span?.rawText) continue;
+    if (isInsideOverlayBounds(span.box, excludeBounds)) continue;
+    const cx = span.box.x + span.box.w / 2;
+    const cy = span.box.y + span.box.h / 2;
+    if (cx < screenW * 0.22 && cy > screenH * 0.64) continue;
+    if (AUGMENT_PICKER_UI_PATTERN.test(span.rawText)) {
+      return true;
+    }
+  }
   return false;
 }
 
@@ -174,8 +192,8 @@ function isLikelyChatOrSentence(rawText) {
 }
 
 /**
- * Given candidate augment matches, select a valid horizontal row of 2-3 augment cards.
- * Real ARAM: Mayhem cards are placed side-by-side at the same vertical band with wide X spacing.
+ * Given candidate augment matches, select a valid horizontal row of 2-4 augment cards
+ * (supports normal 3-card rounds and 4-card Jhin encounter!).
  * Stacked chat pings (same X, different Y) or inline chat mentions (too close in X) are rejected.
  */
 function selectHorizontalCardRow(allMatches, { screenW = 1920, screenH = 1080, minCards = 2 } = {}) {
@@ -184,8 +202,9 @@ function selectHorizontalCardRow(allMatches, { screenW = 1920, screenH = 1080, m
     return allMatches;
   }
 
-  const maxRowDy = Math.max(48, Math.round(screenH * 0.06));
-  const minCardDx = Math.max(180, Math.round(screenW * 0.12));
+  const maxRowDy = Math.max(52, Math.round(screenH * 0.065));
+  // 4-card Jhin layout has slightly tighter horizontal spacing (~18-20% screenW between centers)
+  const minCardDx = Math.max(135, Math.round(screenW * 0.09));
 
   let bestRow = [];
   let bestScore = -1;
@@ -212,7 +231,7 @@ function selectHorizontalCardRow(allMatches, { screenW = 1920, screenH = 1080, m
       }
     }
 
-    const row = spaced.slice(0, 3);
+    const row = spaced.slice(0, 4);
     const score =
       row.length * 10 + row.reduce((sum, m) => sum + m.confidence, 0);
 
@@ -356,9 +375,17 @@ class OcrService {
     this.previewTimer = null;
     this.lastShownOverlay = null; // { championId, band, signature, cardIds, boxesById, rowY, payload }
 
+    // ChampSelect Tier Overlay state (default ON)
+    this.champSelectOverlayEnabled = true;
+    this.lastChampSelectSignature = '';
+    this.champSelectPreviewTimer = null;
+    this.isChampSelectPreview = false;
+
     this.state = {
       autoRunning: false,
       overlayRunning: false,
+      champSelectOverlayEnabled: true,
+      champSelectOverlayVisible: false,
       workerReady: false,
       ocrLang: '',
       lastScanAt: null,
@@ -375,6 +402,7 @@ class OcrService {
   }
 
   setContext({ championId, round, band }) {
+    const prevBand = this.band;
     if (championId !== undefined) {
       this.manualChampionId = championId ? Number(championId) : null;
       if (this.manualChampionId) {
@@ -391,6 +419,10 @@ class OcrService {
     this.state.round = this.round;
     this.state.band = this.band;
     this.state.activeChampionId = this._resolveChampionId();
+    if (prevBand !== this.band) {
+      this.lastChampSelectSignature = '';
+      this.syncChampSelectOverlay(lcuService.getStatus()).catch(() => {});
+    }
   }
 
   _resolveChampionId() {
@@ -486,15 +518,59 @@ class OcrService {
     return this.workerReadyPromise;
   }
 
-  async _sendWorkerCommand(payload) {
+  _killWorker() {
+    if (this.worker) {
+      try {
+        this.worker.kill();
+      } catch {
+        // ignore
+      }
+      this.worker = null;
+    }
+    this.workerReady = false;
+    this.state.workerReady = false;
+    this.workerReadyPromise = null;
+    this.pendingResolve = null;
+    this.pendingReject = null;
+  }
+
+  async _sendWorkerCommand(payload, timeoutMs = 4500) {
     await this._ensureWorker();
     return new Promise((resolve, reject) => {
       if (!this.worker || !this.worker.stdin.writable) {
         return reject(new Error('OCR worker stdin not writable'));
       }
-      this.pendingResolve = resolve;
-      this.pendingReject = reject;
-      this.worker.stdin.write(`${JSON.stringify(payload)}\n`);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        console.warn('[OcrService] OCR worker command timed out; restarting worker');
+        this._killWorker();
+        reject(new Error('OCR 识别超时，已自动重启引擎'));
+      }, timeoutMs);
+
+      this.pendingResolve = (msg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(msg);
+      };
+      this.pendingReject = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(err);
+      };
+      try {
+        this.worker.stdin.write(`${JSON.stringify(payload)}\n`);
+      } catch (err) {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          this._killWorker();
+          reject(err);
+        }
+      }
     });
   }
 
@@ -607,14 +683,21 @@ class OcrService {
       clearTimeout(this.previewTimer);
       this.previewTimer = null;
     }
+    if (this.champSelectPreviewTimer) {
+      clearTimeout(this.champSelectPreviewTimer);
+      this.champSelectPreviewTimer = null;
+    }
     this.lastShownOverlay = null;
     this.overlayBounds = null;
     this.emptyStreak = 0;
     this.notInGameStreak = 0;
     this.manualHoldUntil = 0;
     this.state.isPreview = false;
+    this.isChampSelectPreview = false;
+    this.state.champSelectOverlayVisible = false;
     this.state.detectedCards = [];
     this._sendToOverlay({ cmd: 'hide' });
+    this._sendToOverlay({ cmd: 'hide_champ_select' });
     return this.getStatus();
   }
 
@@ -659,16 +742,17 @@ class OcrService {
     this.state.screenH = screenH;
 
     if (matched.length < minCards) {
-      // If we are already displaying a confirmed card set and at least 1 of its cards is still on screen
-      // at roughly the same row, the picker is STILL OPEN (just 1-2 cards flickered/hovered) -> keep showing!
+      // While the overlay is active, keep it alive indefinitely if ANY already-shown card OR
+      // augment-picker UI text ("强化符文"/"刷新"/"重随" etc.) is still visible on screen!
       if (!manual && this.lastShownOverlay && this.lastShownOverlay.cardIds?.size > 0) {
-        const rowTol = Math.max(80, Math.round(screenH * 0.09));
-        const stillAlive = allMatches.some(
+        const rowTol = Math.max(84, Math.round(screenH * 0.095));
+        const cardStillAlive = allMatches.some(
           (m) =>
             this.lastShownOverlay.cardIds.has(m.augmentId) &&
             Math.abs(m.box.y - this.lastShownOverlay.rowY) <= rowTol
         );
-        if (stillAlive) {
+        const uiStillAlive = hasAugmentPickerUi(spans, screenW, screenH, this.overlayBounds);
+        if (cardStillAlive || uiStillAlive) {
           this.emptyStreak = 0;
           this.lastDetectedAt = now;
           this._sendToOverlay({ cmd: 'keepalive' });
@@ -682,6 +766,7 @@ class OcrService {
       }
 
       if (inManualHold) {
+        this._sendToOverlay({ cmd: 'keepalive' });
         return {
           detectedCards: this.state.detectedCards,
           matchedCount: matched.length,
@@ -692,8 +777,8 @@ class OcrService {
 
       this.emptyStreak++;
       const sinceLastSeen = now - this.lastDetectedAt;
-      // Grace window (~2.6s & >=4 consecutive empty frames) prevents transient VFX/hover from flashing overlay away
-      if (!manual && !this.state.isPreview && this.emptyStreak >= 4 && sinceLastSeen >= 2600) {
+      // Generous grace window (~4.2s & >=6 consecutive empty frames) prevents long-thinking/hover from hiding overlay
+      if (!manual && !this.state.isPreview && this.emptyStreak >= 6 && sinceLastSeen >= 4200) {
         this.lastShownOverlay = null;
         this.overlayBounds = null;
         this.state.detectedCards = [];
@@ -704,7 +789,7 @@ class OcrService {
         matchedCount: matched.length,
         elapsedMs: ocrRes.elapsedMs || 0,
         message: manual
-          ? '未在当前屏幕中央区域识别到海克斯卡片（请确认海克斯三选一界面可见且游戏为无边框模式）'
+          ? '未在当前屏幕识别到海克斯卡片（请切回游戏界面按 F8 扫描，或确认游戏为无边框模式）'
           : undefined,
       };
     }
@@ -712,10 +797,10 @@ class OcrService {
     this.emptyStreak = 0;
     this.lastDetectedAt = now;
     if (manual) {
-      // Hold manual scan visible for 12s so auto-scan or non-game foreground won't immediately clear it
-      this.manualHoldUntil = now + 12000;
+      // Hold manual scan visible for 20s so auto-scan or non-game foreground won't immediately clear it
+      this.manualHoldUntil = now + 20000;
     } else if (matched.length >= 2) {
-      // Auto-scan found a full 2-3 card set in-game; seamlessly take over from any older manual hold
+      // Auto-scan found a full 2-4 card set in-game; seamlessly take over from any older manual hold
       this.manualHoldUntil = 0;
     }
     this.state.isPreview = false;
@@ -747,8 +832,10 @@ class OcrService {
     }
 
     // If user rerolled 1 card, preserve existing locked Y & unchanged card boxes so nothing jumps
-    const prevBoxes = this.lastShownOverlay?.boxesById || new Map();
-    const lockedRowY = this.lastShownOverlay?.rowY ?? Math.min(...matched.map((m) => m.box.y));
+    const prevBoxes = manual ? new Map() : this.lastShownOverlay?.boxesById || new Map();
+    const lockedRowY = manual
+      ? Math.min(...matched.map((m) => m.box.y))
+      : this.lastShownOverlay?.rowY ?? Math.min(...matched.map((m) => m.box.y));
 
     const comparison = await dataService.compareAugments({
       championId: champId,
@@ -799,6 +886,7 @@ class OcrService {
       screenH,
       isPreview: false,
       forceVisible: Boolean(manual),
+      forceRedraw: Boolean(manual),
       cards,
     };
 
@@ -845,6 +933,8 @@ class OcrService {
     this.isScanning = true;
     const run = (async () => {
       await this._waitOverlayReady();
+      // Clear any stale exclude bounds before manual scan so nothing can mask card titles
+      this.overlayBounds = null;
       const ocrRes = await this._sendWorkerCommand({ cmd: 'scan' });
       return await this._processOcrResult(ocrRes, {
         minCards,
@@ -1012,6 +1102,205 @@ class OcrService {
       champion: comparison.champion,
       cards,
       durationMs,
+    };
+  }
+
+  setChampSelectOverlayEnabled(enabled) {
+    this.champSelectOverlayEnabled = Boolean(enabled);
+    this.state.champSelectOverlayEnabled = this.champSelectOverlayEnabled;
+    if (!this.champSelectOverlayEnabled) {
+      this.hideChampSelectOverlay();
+    } else {
+      this.lastChampSelectSignature = '';
+      this.syncChampSelectOverlay(lcuService.getStatus()).catch(() => {});
+    }
+    return this.getStatus();
+  }
+
+  hideChampSelectOverlay() {
+    if (this.champSelectPreviewTimer) {
+      clearTimeout(this.champSelectPreviewTimer);
+      this.champSelectPreviewTimer = null;
+    }
+    this.isChampSelectPreview = false;
+    this.lastChampSelectSignature = '';
+    this.state.champSelectOverlayVisible = false;
+    if (this.overlayRunning) {
+      this._sendToOverlay({ cmd: 'hide_champ_select' });
+    }
+    return this.getStatus();
+  }
+
+  _buildChampSelectPayload({
+    overview,
+    myChampionId,
+    myTeamChampionIds = [],
+    benchChampionIds = [],
+    isPreview = false,
+    forceVisible = false,
+  }) {
+    const byId = new Map((overview.champions || []).map((c) => [c.id, c]));
+    const myRaw = myChampionId ? byId.get(Number(myChampionId)) : null;
+
+    const toItem = (c, { isMe = false, compareWr = null } = {}) => {
+      if (!c) return null;
+      const topAugs = [
+        ...(c.topAugments?.kPrismatic || []).slice(0, 1),
+        ...(c.topAugments?.kGold || []).slice(0, 1),
+      ]
+        .map((a) => a.name)
+        .filter(Boolean);
+      const diff = compareWr != null ? Number((c.winRate - compareWr).toFixed(4)) : 0;
+      return {
+        id: c.id,
+        name: c.name,
+        tier: c.tier,
+        rank: c.rank,
+        totalChampions: overview.totalChampions || 173,
+        winRate: c.winRate,
+        games: c.games,
+        isMe,
+        diff,
+        betterThanMine: compareWr != null && c.winRate - compareWr >= 0.005,
+        topAugs,
+      };
+    };
+
+    const myChamp = toItem(myRaw, { isMe: true });
+    const myWr = myChamp ? myChamp.winRate : null;
+
+    const seenBench = new Set();
+    const bench = [];
+    for (const id of benchChampionIds) {
+      const nid = Number(id);
+      if (!nid || seenBench.has(nid)) continue;
+      seenBench.add(nid);
+      const item = toItem(byId.get(nid), { isMe: false, compareWr: myWr });
+      if (item) bench.push(item);
+    }
+    bench.sort((a, b) => b.winRate - a.winRate || a.rank - b.rank);
+
+    const seenTeam = new Set();
+    const team = [];
+    for (const id of myTeamChampionIds) {
+      const nid = Number(id);
+      if (!nid || seenTeam.has(nid)) continue;
+      seenTeam.add(nid);
+      const item = toItem(byId.get(nid), { isMe: nid === Number(myChampionId) });
+      if (item) team.push(item);
+    }
+    team.sort((a, b) => b.winRate - a.winRate || a.rank - b.rank);
+
+    const bandInfo = (overview.availableBands || []).find((b) => b.key === overview.band);
+    return {
+      cmd: 'show_champ_select',
+      band: overview.band || this.band,
+      bandLabel: bandInfo?.shortLabel || overview.bandLabel || '全体',
+      patch: overview.patch || '16.23',
+      isPreview: Boolean(isPreview),
+      forceVisible: Boolean(forceVisible || isPreview),
+      myChampion: myChamp,
+      benchChampions: bench.slice(0, 10),
+      teamChampions: team.slice(0, 5),
+    };
+  }
+
+  async syncChampSelectOverlay(lcuStatus) {
+    if (!this.champSelectOverlayEnabled) {
+      if (this.state.champSelectOverlayVisible && !this.isChampSelectPreview) {
+        this.hideChampSelectOverlay();
+      }
+      return;
+    }
+
+    if (!lcuStatus || lcuStatus.phase !== 'ChampSelect') {
+      if (!this.isChampSelectPreview && (this.state.champSelectOverlayVisible || this.lastChampSelectSignature)) {
+        this.hideChampSelectOverlay();
+      }
+      return;
+    }
+
+    const myId = lcuStatus.myChampionId || 0;
+    const teamIds = Array.isArray(lcuStatus.myTeamChampionIds) ? lcuStatus.myTeamChampionIds : [];
+    const benchIds = Array.isArray(lcuStatus.benchChampionIds) ? lcuStatus.benchChampionIds : [];
+    if (!myId && teamIds.length === 0 && benchIds.length === 0) return;
+
+    const sig = `${this.band}|${lcuStatus.demoMode ? 1 : 0}|${myId}|${teamIds.join(',')}|${benchIds.join(',')}`;
+    if (sig === this.lastChampSelectSignature && this.state.champSelectOverlayVisible) {
+      return;
+    }
+
+    const overview = await dataService.getOverview(false, this.band);
+    const payload = this._buildChampSelectPayload({
+      overview,
+      myChampionId: myId,
+      myTeamChampionIds: teamIds,
+      benchChampionIds: benchIds,
+      isPreview: false,
+      forceVisible: Boolean(lcuStatus.demoMode),
+    });
+
+    await this._waitOverlayReady();
+    if (!this.overlayRunning) return;
+
+    this.isChampSelectPreview = false;
+    this.lastChampSelectSignature = sig;
+    this.state.champSelectOverlayVisible = true;
+    this._sendToOverlay(payload);
+  }
+
+  async showChampSelectPreviewOverlay({ band, durationMs = 10000 } = {}) {
+    const useBand = band || this.band;
+    const overview = await dataService.getOverview(false, useBand);
+    const champs = overview.champions || [];
+    if (champs.length < 10) {
+      throw new Error('英雄数据尚未加载完成');
+    }
+
+    // Build a realistic ARAM ChampSelect preview (1 mid-tier my champ + strong OP/T1 & weak T4 bench + 5-man team)
+    const myChamp = champs[Math.min(45, champs.length - 1)];
+    const teamIds = [
+      myChamp.id,
+      champs[2]?.id,
+      champs[18]?.id,
+      champs[75]?.id,
+      champs[130]?.id,
+    ].filter(Boolean);
+    const benchIds = [
+      champs[0]?.id,
+      champs[4]?.id,
+      champs[26]?.id,
+      champs[62]?.id,
+      champs[115]?.id,
+      champs[champs.length - 3]?.id,
+    ].filter(Boolean);
+
+    const payload = this._buildChampSelectPayload({
+      overview,
+      myChampionId: myChamp.id,
+      myTeamChampionIds: teamIds,
+      benchChampionIds: benchIds,
+      isPreview: true,
+      forceVisible: true,
+    });
+
+    await this._waitOverlayReady();
+    this.isChampSelectPreview = true;
+    this.state.champSelectOverlayVisible = true;
+    this._sendToOverlay(payload);
+
+    if (this.champSelectPreviewTimer) clearTimeout(this.champSelectPreviewTimer);
+    this.champSelectPreviewTimer = setTimeout(() => {
+      if (this.isChampSelectPreview) {
+        this.hideChampSelectOverlay();
+      }
+    }, durationMs);
+
+    return {
+      ok: true,
+      durationMs,
+      myChampion: payload.myChampion,
+      benchCount: payload.benchChampions.length,
     };
   }
 }

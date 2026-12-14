@@ -16,9 +16,11 @@ import {
   fetchOcrStatus,
   fetchOverview,
   scanOcrOnce,
+  setChampSelectOverlay,
   setLcuDemo,
   startOcrAuto,
   stopOcrAuto,
+  testChampSelectOverlay,
   testOcrOverlay,
   triggerRefresh,
   updateLcuConfig,
@@ -364,6 +366,14 @@ export default function App() {
               }}
               onTestPreview={async () => {
                 const res = await testOcrOverlay(activeOcrChampion?.id || selectedChampionId, band);
+                setOcr(res.status);
+              }}
+              onToggleChampSelectOverlay={async (enabled) => {
+                const st = await setChampSelectOverlay(enabled);
+                setOcr(st);
+              }}
+              onTestChampSelectPreview={async () => {
+                const res = await testChampSelectOverlay(band);
                 setOcr(res.status);
               }}
               onClearOverlay={async () => {

@@ -244,6 +244,7 @@ class LcuService {
     };
     this.championResolver = null; // optional fn(name) => championId
     this.onChampionDetected = null; // optional fn(championId) for background prefetch
+    this.onStateChange = null; // optional fn(status) for ChampSelect floating tier overlay
     this.lastPrefetchedChampId = null;
     this.state = {
       connected: false,
@@ -271,6 +272,19 @@ class LcuService {
 
   setOnChampionDetected(fn) {
     this.onChampionDetected = fn;
+  }
+
+  setOnStateChange(fn) {
+    this.onStateChange = fn;
+  }
+
+  _notifyStateChange() {
+    if (!this.onStateChange) return;
+    try {
+      this.onStateChange(this.getStatus());
+    } catch {
+      // ignore state listener errors
+    }
   }
 
   _notifyChampionDetected(champId) {
@@ -374,6 +388,7 @@ class LcuService {
   setDemoState({ enabled, championIds = [] }) {
     if (!enabled) {
       this.demoState = null;
+      this._notifyStateChange();
       return this.getStatus();
     }
     const pool = [...championIds];
@@ -405,6 +420,7 @@ class LcuService {
       inGameChampionName: '',
       lastUpdated: new Date().toISOString(),
     };
+    this._notifyStateChange();
     return this.getStatus();
   }
 
@@ -602,6 +618,7 @@ class LcuService {
             lastUpdated: new Date().toISOString(),
           };
           this._notifyChampionDetected(detectedId);
+          this._notifyStateChange();
           return;
         }
 
@@ -617,6 +634,7 @@ class LcuService {
           inGameChampionName: '',
           lastUpdated: new Date().toISOString(),
         };
+        this._notifyStateChange();
         return;
       }
 
@@ -695,6 +713,7 @@ class LcuService {
         lastUpdated: new Date().toISOString(),
       };
       this._notifyChampionDetected(myChampionId);
+      this._notifyStateChange();
     } catch {
       this.credentials = null;
       this.state = {
@@ -709,6 +728,7 @@ class LcuService {
         inGameChampionName: '',
         lastUpdated: new Date().toISOString(),
       };
+      this._notifyStateChange();
     } finally {
       this.isPolling = false;
     }

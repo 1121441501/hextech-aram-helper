@@ -147,6 +147,13 @@ lcuService.setOnChampionDetected((champId) => {
   dataService.prefetchChampion(champId);
 });
 
+// Automatically sync ChampSelect floating tier overlay whenever LCU enters/updates/leaves ChampSelect
+lcuService.setOnStateChange((status) => {
+  ocrService.syncChampSelectOverlay(status).catch((err) => {
+    console.warn('[ChampSelectOverlay] sync warning:', err.message);
+  });
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ ok: true, time: new Date().toISOString() });
 });
@@ -298,6 +305,26 @@ app.post('/api/ocr/test-overlay', async (req, res) => {
 app.post('/api/ocr/clear', (_req, res) => {
   const status = ocrService.clearOverlay();
   res.json(status);
+});
+
+app.post('/api/ocr/champ-select-overlay', (req, res) => {
+  const enabled = Boolean(req.body?.enabled);
+  const status = ocrService.setChampSelectOverlayEnabled(enabled);
+  res.json(status);
+});
+
+app.post('/api/ocr/test-champ-select-overlay', async (req, res) => {
+  try {
+    const { band, durationMs } = req.body || {};
+    const result = await ocrService.showChampSelectPreviewOverlay({
+      band,
+      durationMs: durationMs || 10000,
+    });
+    res.json({ ...result, status: ocrService.getStatus() });
+  } catch (err) {
+    console.error('[API /ocr/test-champ-select-overlay]', err);
+    res.status(500).json({ error: '触发选人 T 度悬浮窗预览失败', detail: err.message });
+  }
 });
 
 // --- Desktop Window & System Tray Lifecycle ---

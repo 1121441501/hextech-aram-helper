@@ -9,6 +9,7 @@ import {
   Scale,
   Square,
   Sparkles,
+  Trophy,
 } from 'lucide-react';
 import type { ChampionSummary, OcrStatus } from '../types';
 import {
@@ -26,6 +27,8 @@ interface OcrOverlayPanelProps {
   onStopAuto: () => Promise<void>;
   onScanOnce: () => Promise<string | void>;
   onTestPreview: () => Promise<void>;
+  onToggleChampSelectOverlay: (enabled: boolean) => Promise<void>;
+  onTestChampSelectPreview: () => Promise<void>;
   onClearOverlay: () => Promise<void>;
   onSyncToCompare: (champId: number, augIds: number[]) => void;
 }
@@ -37,6 +40,8 @@ export function OcrOverlayPanel({
   onStopAuto,
   onScanOnce,
   onTestPreview,
+  onToggleChampSelectOverlay,
+  onTestChampSelectPreview,
   onClearOverlay,
   onSyncToCompare,
 }: OcrOverlayPanelProps) {
@@ -59,6 +64,7 @@ export function OcrOverlayPanel({
 
   const detected = ocr?.detectedCards || [];
   const autoRunning = Boolean(ocr?.autoRunning);
+  const csOverlayEnabled = ocr?.champSelectOverlayEnabled !== false;
 
   return (
     <div className="hextech-panel rounded-2xl p-3.5 sm:p-4 mb-5 border-[#0AC8B9]/25">
@@ -159,7 +165,7 @@ export function OcrOverlayPanel({
               runAction(
                 'preview',
                 onTestPreview,
-                '已在你的桌面弹出 10 秒透明置顶悬浮窗预览（鼠标穿透，按 F10 可提前关闭）'
+                '已在你的桌面弹出 10 秒局内海克斯悬浮窗预览（鼠标穿透，按 F10 可提前关闭）'
               )
             }
             className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-fuchsia-500/15 text-fuchsia-200 border border-fuchsia-400/40 hover:bg-fuchsia-500/25 transition cursor-pointer disabled:opacity-50"
@@ -169,10 +175,53 @@ export function OcrOverlayPanel({
             ) : (
               <Eye className="w-3.5 h-3.5" />
             )}
-            桌面预览悬浮窗
+            预览局内浮窗
           </button>
 
-          {detected.length > 0 && (
+          <button
+            type="button"
+            disabled={Boolean(busyAction)}
+            onClick={() =>
+              runAction(
+                'cs-toggle',
+                () => onToggleChampSelectOverlay(!csOverlayEnabled),
+                !csOverlayEnabled
+                  ? '已开启选人界面 T 度悬浮窗（进入选人阶段自动贴靠客户端显示）'
+                  : '已关闭选人界面 T 度悬浮窗'
+              )
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer disabled:opacity-50 ${
+              csOverlayEnabled
+                ? 'bg-[#C8AA6E]/15 text-[#F0E6D2] border-[#C8AA6E]/50 hover:bg-[#C8AA6E]/25'
+                : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-slate-200'
+            }`}
+            title="进入大乱斗选人阶段时，自动在客户端旁悬浮显示当前英雄、备选骰子池与队友的 T 度和胜率"
+          >
+            <Trophy className={`w-3.5 h-3.5 ${csOverlayEnabled ? 'text-[#F5C518]' : ''}`} />
+            选人T度浮窗：{csOverlayEnabled ? '开' : '关'}
+          </button>
+
+          <button
+            type="button"
+            disabled={Boolean(busyAction)}
+            onClick={() =>
+              runAction(
+                'cs-preview',
+                onTestChampSelectPreview,
+                '已在桌面右上角弹出 10 秒选人界面 T 度悬浮窗预览（按 F10 可立即关闭）'
+              )
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-500/15 text-amber-200 border border-amber-400/40 hover:bg-amber-500/25 transition cursor-pointer disabled:opacity-50"
+          >
+            {busyAction === 'cs-preview' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Eye className="w-3.5 h-3.5" />
+            )}
+            预览选人浮窗
+          </button>
+
+          {(detected.length > 0 || ocr?.champSelectOverlayVisible) && (
             <button
               type="button"
               disabled={Boolean(busyAction)}
@@ -222,7 +271,11 @@ export function OcrOverlayPanel({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+          <div
+            className={`grid grid-cols-1 gap-2.5 ${
+              detected.length >= 4 ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-3'
+            }`}
+          >
             {detected.map((card) => {
               const rs = rarityStyle(card.rarity);
               return (

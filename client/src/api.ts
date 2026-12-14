@@ -149,3 +149,22 @@ export function testOcrOverlay(championId?: number | null, band?: DataBand): Pro
 export function clearOcrOverlay(): Promise<OcrStatus> {
   return requestJson<OcrStatus>('/api/ocr/clear', { method: 'POST' });
 }
+
+export function setChampSelectOverlay(enabled: boolean): Promise<OcrStatus> {
+  return requestJson<OcrStatus>('/api/ocr/champ-select-overlay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function testChampSelectOverlay(band?: DataBand): Promise<{
+  ok: boolean;
+  status: OcrStatus;
+}> {
+  return requestJson('/api/ocr/test-champ-select-overlay', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ band, durationMs: 10000 }),
+  });
+}
