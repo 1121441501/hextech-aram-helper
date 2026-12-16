@@ -194,6 +194,7 @@ function registerAsset(assetKey, relPath, filePath) {
 }
 
 registerAsset('ocrWorker.ps1', 'ocrWorker.ps1', OCR_WORKER);
+registerAsset('bootMatcher.cs', 'bootMatcher.cs', path.join(ROOT, 'server', 'services', 'bootMatcher.cs'));
 registerAsset('overlay.exe', 'overlay.exe', OVERLAY_EXE);
 registerAsset('desktop.exe', 'desktop.exe', DESKTOP_EXE);
 

@@ -210,6 +210,21 @@ function assignChampionTiers(champions) {
   });
 }
 
+function bootStats(itemMeta, holdings) {
+  return Object.entries(itemMeta || {})
+    .filter(([id, item]) => id !== '1001' && item?.types?.includes('Boots') && item.name)
+    .map(([id, item]) => {
+      const stat = holdings?.[id];
+      const games = stat?.games || 0;
+      return {
+        id, name: item.name, games,
+        winRate: games && Number.isFinite(stat.win_rate) ? stat.win_rate : null,
+        lowSample: Boolean(stat?.low_sample),
+      };
+    })
+    .sort((a, b) => b.games - a.games);
+}
+
 class DataService {
   constructor() {
     this.staticCache = null; // { latest, ddv, ddChamps, ddSpells, cherryById, arenaByApiName, augMeta, coreBuilds, heroItems, heroHoldings, itemMeta, fetchedAt }
@@ -682,6 +697,24 @@ class DataService {
     return skillMasteries;
   }
 
+  // These two item datasets are shared by all bands. Keep the author's build
+  // ranking and purchase order, never infer a trio from individual win rates.
+  async getShopItems(champId) {
+    const { coreBuilds, itemMeta, heroHoldings, ddv } = await this._getStaticBundle();
+    const first = coreBuilds?.[champId]?.find((b) =>
+      b.items?.length === 3 && b.games > 0 && Number.isFinite(b.win) &&
+      b.items.every((id) => itemMeta?.[id]?.name));
+    return {
+      ddv,
+      build: first ? {
+        items: first.items.map((id) => itemMeta[id].name),
+        winRate: first.win,
+        games: first.games,
+      } : null,
+      boots: bootStats(itemMeta, heroHoldings?.[champId]),
+    };
+  }
+
   async getChampionDetail(champId, forceRefresh = false, { includeSkills = true, band = 'all' } = {}) {
     const idStr = String(champId);
     const normBand = normalizeBand(band);
@@ -805,25 +838,14 @@ class DataService {
     const singleItems = rawSingleItems.slice(0, 12);
 
     // Boots from hero_item_holdings.json (exclude basic 300g boots 1001)
-    const boots = Object.entries(heroHoldings?.[idStr] || {})
-      .map(([itemId, st]) => {
-        if (itemId === '1001' || !st || !st.games || st.low_sample) return null;
-        const meta = itemMeta?.[itemId];
-        if (!meta?.types?.includes('Boots')) return null;
-        const info = resolveItem(itemId);
-        const wr = st.win_rate || 0;
-        const pickRate = allChampGames > 0 ? st.games / allChampGames : 0;
-        return {
-          ...info,
-          winRate: wr,
-          lift: wr - champ.winRate,
-          pickRate,
-          games: st.games,
-        };
-      })
-      .filter(Boolean)
-      .sort((a, b) => b.games - a.games)
-      .slice(0, 5);
+    const boots = bootStats(itemMeta, heroHoldings?.[idStr])
+      .filter((b) => b.winRate != null && !b.lowSample)
+      .slice(0, 5)
+      .map(({ id, games, winRate }) => ({
+        ...resolveItem(id), games, winRate,
+        lift: winRate - champ.winRate,
+        pickRate: allChampGames > 0 ? games / allChampGames : 0,
+      }));
 
     // Summoner spells from band-specific hero_spells.json
     const totalSpellGames = Object.values(heroSpells?.[idStr] || {}).reduce(

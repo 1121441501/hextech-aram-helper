@@ -3,6 +3,7 @@ import readline from 'node:readline';
 import { dataService } from './dataService.js';
 import { lcuService } from './lcuService.js';
 import { runtime } from './runtime.js';
+import { findShopAnchor, loadBootTemplates, locateBoots, stableBox } from './shopService.js';
 
 const OCR_WORKER_SCRIPT = runtime.ocrWorkerScript;
 
@@ -116,6 +117,7 @@ function finalizeSpan(wordList) {
     rawText,
     normText: normChars.join(''),
     normBoxes,
+    boxAt(start, length) { return sliceSpanBox(this, start, length); },
     box: { x: minX, y: minY, w: maxX - minX, h: maxY - minY },
   };
 }
@@ -360,6 +362,9 @@ class OcrService {
     this.band = 'all';
     this.previewTimer = null;
     this.lastShownOverlay = null;
+    this.gameRevision = 0;
+    this.shopPayload = null;
+    this.bootTemplates = null;
 
     // ChampSelect Tier Overlay state (default ON)
     this.champSelectOverlayEnabled = true;
@@ -371,6 +376,7 @@ class OcrService {
     this.state = {
       autoRunning: false,
       overlayRunning: false,
+      shopOverlayEnabled: true,
       champSelectOverlayEnabled: true,
       champSelectOverlayVisible: false,
       workerReady: false,
@@ -412,16 +418,17 @@ class OcrService {
     }
   }
 
-  _resolveChampionId() {
+  _resolveChampionId(fallback = 103) {
     const lcu = lcuService.getStatus();
     if (lcu?.myChampionId) return lcu.myChampionId;
     if (this.manualChampionId) return this.manualChampionId;
-    return 103; // fallback Ahri
+    return fallback;
   }
 
   getStatus() {
     return {
       ...this.state,
+      shopOverlayVisible: Boolean(this.shopPayload),
       autoRunning: this.autoRunning,
       overlayRunning: this.overlayRunning,
       workerReady: this.workerReady,
@@ -666,6 +673,11 @@ class OcrService {
   }
 
   _hideCards() {
+    this.gameRevision++;
+    this.shopPayload = null;
+    if (this.previewTimer) clearTimeout(this.previewTimer);
+    this.previewTimer = null;
+    this.state.isPreview = false;
     this.lastShownOverlay = null;
     this.overlayBounds = null;
     this.emptyStreak = 0;
@@ -676,23 +688,95 @@ class OcrService {
   }
 
   clearOverlay() {
-    if (this.previewTimer) {
-      clearTimeout(this.previewTimer);
-      this.previewTimer = null;
-    }
     this._hideCards();
-    this.state.isPreview = false;
     return this.hideChampSelectOverlay();
+  }
+
+  setShopOverlayEnabled(enabled) {
+    this.state.shopOverlayEnabled = Boolean(enabled);
+    if (!enabled && this.shopPayload) this._hideCards();
+    return this.getStatus();
+  }
+
+  _shopScanOptions() {
+    if (!this.state.shopOverlayEnabled) return {};
+    return {
+      searchShop: true,
+      // Icon matching only runs on subsequent frames of a confirmed shop.
+      bootTemplates: this.shopPayload ? this.bootTemplates?.files : undefined,
+    };
+  }
+
+  async _showShop({ anchor, spans, frame, champion, manual, preview = false }) {
+    const revision = this.gameRevision;
+    const { build, boots, ddv } = await dataService.getShopItems(champion.id);
+    if (revision !== this.gameRevision || (!preview && !this.state.shopOverlayEnabled)) return;
+    if (!build && !boots.some((b) => b.winRate != null)) {
+      this._hideCards();
+      this.state.lastError = '当前英雄暂无商店装备统计';
+      return;
+    }
+    if (!preview && this.bootTemplates?.version !== ddv) {
+      const cache = { version: ddv, files: [] };
+      this.bootTemplates = cache;
+      loadBootTemplates(ddv, boots).then((files) => { cache.files = files; }).catch(() => {});
+    }
+    const previous = this.shopPayload;
+    const payload = {
+      cmd: 'show_shop',
+      championName: champion.name,
+      build,
+      boots: preview ? boots : locateBoots(boots, frame, spans, anchor, previous?.boots),
+      shopAnchor: preview ? undefined : stableBox(anchor, previous?.shopAnchor, frame.screenH),
+      screenW: frame?.screenW,
+      screenH: frame?.screenH,
+      isPreview: preview,
+      forceVisible: preview,
+    };
+    if (preview || this.lastShownOverlay || this.state.isPreview) this._hideCards();
+    this.state.lastError = '';
+    this.state.activeChampionId = champion.id;
+    this.state.isPreview = preview;
+    this.shopPayload = payload;
+    if (manual || preview || JSON.stringify(previous) !== JSON.stringify(payload)) {
+      this._sendToOverlay(payload);
+    }
+    // A one-shot F8 scan has no subsequent frame to tell us the shop closed.
+    if (manual && !this.autoRunning) this._expireShop(payload, 10000);
+    return payload;
+  }
+
+  _expireShop(payload, durationMs) {
+    if (this.previewTimer) clearTimeout(this.previewTimer);
+    this.previewTimer = setTimeout(() => {
+      if (this.shopPayload === payload) this._hideCards();
+    }, durationMs);
+  }
+
+  async showShopPreview({ championId, band, durationMs = 10000 } = {}) {
+    const revision = this.gameRevision;
+    const champId = Number(championId) || this._resolveChampionId();
+    const overview = await dataService.getOverview(false, band || this.band);
+    const champion = overview.champions.find((c) => c.id === champId);
+    if (!champion) throw new Error('找不到当前英雄');
+    if (!await this._waitOverlayReady()) throw new Error('商店浮窗启动失败');
+    if (revision !== this.gameRevision) throw new Error('预览已取消');
+    const payload = await this._showShop({ champion, preview: true });
+    if (!payload) throw new Error(this.state.lastError || '预览已取消');
+    this._expireShop(payload, durationMs);
+    return { ok: true, champion, durationMs };
   }
 
   async _processOcrResult(ocrRes, { minCards = 2, championIdOverride = null, manual = false } = {}) {
     if (!ocrRes || !ocrRes.ok) {
+      if (this.shopPayload) this._hideCards();
       this.state.lastError = ocrRes?.error || 'OCR 扫描失败';
       return { detectedCards: [], elapsedMs: 0, error: this.state.lastError };
     }
 
     const now = Date.now();
     if (ocrRes.skipped && ocrRes.reason === 'not_in_game') {
+      if (this.shopPayload) this._hideCards();
       this.emptyStreak = 0;
       this.wasAway = true;
       // The overlay hides itself on focus loss. Only desktop scans need an explicit expiry.
@@ -702,7 +786,9 @@ class OcrService {
       return { detectedCards: [], skipped: true, reason: 'not_in_game', elapsedMs: 0 };
     }
 
+    const revision = this.gameRevision;
     const overview = await dataService.getOverview(false, this.band);
+    if (revision !== this.gameRevision) return { detectedCards: [], skipped: true };
     const screenW = ocrRes.screenW || 1920;
     const screenH = ocrRes.screenH || 1080;
     const champId = championIdOverride || this._resolveChampionId();
@@ -722,18 +808,41 @@ class OcrService {
       this.overlayBounds = null;
     }
     const spans = buildTextSpans(ocrRes.words || []);
-    const { row: matched, allMatches } = matchAugmentsInSpans(spans, overview.augments, {
-      screenW,
-      screenH,
-      minCards,
-      excludeBounds: this.overlayBounds,
-    });
-
     this.state.lastScanAt = new Date().toISOString();
     this.state.lastScanMs = ocrRes.elapsedMs || 0;
     this.state.lastError = '';
     this.state.screenW = screenW;
     this.state.screenH = screenH;
+
+    let anchor = null;
+    if (this.state.shopOverlayEnabled && ocrRes.inGame !== false) {
+      anchor = findShopAnchor(spans, screenW, screenH);
+      // Hover tooltips can cover shop labels. Multiple visible boots confirm
+      // an already open shop, but a single equipped boot must not keep it open.
+      if (!anchor && this.shopPayload?.screenW === screenW && this.shopPayload.screenH === screenH &&
+          ocrRes.bootBoxes?.length >= 2) {
+        anchor = this.shopPayload.shopAnchor;
+      }
+    }
+    if (anchor) {
+      // Do not recommend the default preview champion when live detection is unavailable.
+      const shopId = Number(championIdOverride || this._resolveChampionId(null));
+      const champion = overview.champions.find((c) => c.id === shopId);
+      if (!champion) {
+        this._hideCards();
+        this.state.lastError = '商店已打开，请在助手中选择当前英雄';
+      } else {
+        await this._showShop({ anchor, spans, frame: ocrRes, champion, manual });
+      }
+      return {
+        detectedCards: [], elapsedMs: ocrRes.elapsedMs || 0,
+        message: this.state.lastError || (manual ? '已识别商店，显示当前英雄出装与鞋子胜率' : undefined),
+      };
+    }
+    if (this.shopPayload) this._hideCards();
+    const { row: matched, allMatches } = matchAugmentsInSpans(spans, overview.augments, {
+      screenW, screenH, minCards, excludeBounds: this.overlayBounds,
+    });
 
     const rowSnapTol = Math.max(48, Math.round(screenH * 0.055));
     const previousBox = (match) => {
@@ -811,6 +920,7 @@ class OcrService {
       ? last.rowY
       : Math.min(...matched.map((m) => m.box.y));
 
+    const comparisonRevision = this.gameRevision;
     const comparison = await dataService.compareAugments({
       championId: champId,
       augmentIds: matched.map((m) => m.augmentId),
@@ -818,6 +928,7 @@ class OcrService {
       band: this.band,
     });
 
+    if (comparisonRevision !== this.gameRevision) return { detectedCards: [], skipped: true };
     const cmpById = new Map((comparison.items || []).map((it) => [it.id, it]));
     const nextBoxesById = new Map();
     const cards = matched
@@ -906,7 +1017,10 @@ class OcrService {
       await this._waitOverlayReady();
       // Clear any stale exclude bounds before manual scan so nothing can mask card titles
       this.overlayBounds = null;
-      const ocrRes = await this._sendWorkerCommand({ cmd: 'scan' });
+      if (this.state.isPreview) this._hideCards();
+      const revision = this.gameRevision;
+      const ocrRes = await this._sendWorkerCommand({ cmd: 'scan', ...this._shopScanOptions() });
+      if (revision !== this.gameRevision) return { detectedCards: [], skipped: true };
       return await this._processOcrResult(ocrRes, {
         minCards,
         championIdOverride: championId,
@@ -923,7 +1037,7 @@ class OcrService {
   }
 
   async scanImageFile(filePath, { minCards = 1, championId = null } = {}) {
-    const ocrRes = await this._sendWorkerCommand({ cmd: 'scan_file', path: filePath });
+    const ocrRes = await this._sendWorkerCommand({ cmd: 'scan_file', path: filePath, ...this._shopScanOptions() });
     return await this._processOcrResult(ocrRes, {
       minCards,
       championIdOverride: championId,
@@ -955,13 +1069,15 @@ class OcrService {
       const run = (async () => {
         try {
           const last = this.lastShownOverlay;
+          const revision = this.gameRevision;
           const ocrRes = await this._sendWorkerCommand({
             cmd: 'scan',
             onlyInGame: true,
+            ...this._shopScanOptions(),
             titleY: last && !wideSearch ? last.rowY / last.payload.screenH : undefined,
-            centerOnly: !last && !wideSearch,
+            centerOnly: !this.shopPayload && !last && !wideSearch,
           });
-          if (!this.autoRunning || this.state.isPreview) return;
+          if (!this.autoRunning || this.state.isPreview || revision !== this.gameRevision) return;
           const result = await this._processOcrResult(ocrRes, { minCards: 2, manual: false });
           // Confirm a newly found row with a wide scan (there can be a fourth
           // card), then widen again only when the title strip loses a card.
@@ -970,6 +1086,7 @@ class OcrService {
             wideSearch = !wideSearch && (!last || result.retained || count < 3);
           }
         } catch (err) {
+          if (this.shopPayload && !this.state.isPreview) this._hideCards();
           this.state.lastError = err.message;
         }
       })();
@@ -1056,6 +1173,7 @@ class OcrService {
       relativeAnchor: anchors[idx] || anchors[0],
     }));
 
+    this._hideCards();
     this.state.isPreview = true;
     this.state.activeChampionId = champId;
     this.state.detectedCards = cards;

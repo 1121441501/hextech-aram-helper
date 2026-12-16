@@ -655,7 +655,7 @@ export function ChampionDetailView({
                   </div>
 
                   <div>
-                    <div className="text-[11px] text-slate-400 mb-1.5">核心两件套</div>
+                    <div className="text-[11px] text-slate-400 mb-1.5">核心装备购买顺序</div>
                     <div className="flex items-center gap-2 flex-wrap">
                       {cluster.coreItems.map((it) => (
                         <div

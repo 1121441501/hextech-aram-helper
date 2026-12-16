@@ -118,6 +118,10 @@ function Get-OcrRegion($req, [int]$screenW, [int]$screenH) {
     # Clipping the vertical card borders helps WinRT separate text from frames.
     $top = 0.26
     $bottom = 0.60
+  } elseif ($req.searchShop) {
+    # Include both draggable shop tabs and bottom-row actions on wide scans.
+    $top = 0.05
+    $bottom = 0.90
   }
   return [System.Drawing.Rectangle]::new(
     [math]::Floor($screenW * 0.04), [math]::Floor($screenH * $top),
@@ -125,7 +129,24 @@ function Get-OcrRegion($req, [int]$screenW, [int]$screenH) {
   )
 }
 
-function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$offsetY, [int]$screenW, [int]$screenH) {
+function Find-BootIcons($bmp, $templates, $offsetX, $offsetY, $screenH) {
+  if (-not $templates -or $script:matcherUnavailable) { return }
+  try {
+    if (-not ('BootMatcher' -as [type])) {
+      Add-Type -ReferencedAssemblies System.Drawing -Path (Join-Path $PSScriptRoot 'bootMatcher.cs') -ErrorAction Stop
+    }
+    $hits = [BootMatcher]::Find($bmp, [string[]]$templates.id, [string[]]$templates.path, $screenH)
+    foreach ($hit in $hits) {
+      @{ id = $hit.id; x = $hit.x + $offsetX; y = $hit.y + $offsetY; w = $hit.w; h = $hit.h }
+    }
+  } catch {
+    # An unavailable compiler must never take down WinRT card recognition.
+    $script:matcherUnavailable = $true
+    [Console]::Error.WriteLine("Boot matching unavailable: " + $_.Exception.Message)
+  }
+}
+
+function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$offsetY, [int]$screenW, [int]$screenH, $templates) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $script:frameCount++
 
@@ -136,6 +157,11 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
   $scale = 1.0
   if ($screenH -lt 1024 -or ($screenH -gt 1440 -and -not $tracking)) {
     $scale = [math]::Min(2.0, 1200.0 / $screenH)
+  }
+  # Shop tabs are considerably smaller than augment titles. Upscale only
+  # the expanded shop search, leaving the hot card-tracking path unchanged.
+  if ($bmp.Height -ge $screenH * 0.8 -and $screenH -le 1080) {
+    $scale = [math]::Min(2.0, 1440.0 / $screenH)
   }
   $maxWidth = if ($tracking) { 4096.0 } else { 3400.0 }
   $scale = [math]::Min($scale, $maxWidth / $bmp.Width)
@@ -181,7 +207,6 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
     $decoder = Await-WinRT ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($ras)) ([Windows.Graphics.Imaging.BitmapDecoder])
     $softBmp = Await-WinRT ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
     $result = Await-WinRT ($ocrEngine.RecognizeAsync($softBmp)) ([Windows.Media.Ocr.OcrResult])
-    $sw.Stop()
 
     foreach ($line in $result.Lines) {
       $wArr = @($line.Words)
@@ -206,6 +231,8 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
     }
   }
 
+  $bootBoxes = @(Find-BootIcons $bmp $templates $offsetX $offsetY $screenH)
+  $sw.Stop()
   return @{
     ok = $true
     lang = $lang.LanguageTag
@@ -215,6 +242,7 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
     offsetY = $offsetY
     elapsedMs = [int]$sw.ElapsedMilliseconds
     words = $wordsList
+    bootBoxes = $bootBoxes
   }
 }
 
@@ -260,7 +288,7 @@ while ($true) {
         } finally {
           $g.Dispose()
         }
-        $out = Invoke-OcrOnBitmap $bmp $region.X $region.Y $screenW $screenH
+        $out = Invoke-OcrOnBitmap $bmp $region.X $region.Y $screenW $screenH $req.bootTemplates
         $out.inGame = $inGame
       } finally {
         $bmp.Dispose()
@@ -275,7 +303,7 @@ while ($true) {
         $region = Get-OcrRegion $req $image.Width $image.Height
         $bmp = $image.Clone($region, $image.PixelFormat)
         try {
-          $out = Invoke-OcrOnBitmap $bmp $region.X $region.Y $image.Width $image.Height
+          $out = Invoke-OcrOnBitmap $bmp $region.X $region.Y $image.Width $image.Height $req.bootTemplates
         } finally {
           $bmp.Dispose()
         }

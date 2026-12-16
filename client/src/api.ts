@@ -150,6 +150,25 @@ export function clearOcrOverlay(): Promise<OcrStatus> {
   return requestJson<OcrStatus>('/api/ocr/clear', { method: 'POST' });
 }
 
+export function setShopOverlay(enabled: boolean): Promise<OcrStatus> {
+  return requestJson('/api/ocr/shop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+}
+
+export function testShopOverlay(championId: number, band: DataBand): Promise<{
+  ok: boolean;
+  status: OcrStatus;
+}> {
+  return requestJson('/api/ocr/shop/preview', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ championId, band, durationMs: 10000 }),
+  });
+}
+
 export function setChampSelectOverlay(enabled: boolean): Promise<OcrStatus> {
   return requestJson<OcrStatus>('/api/ocr/champ-select-overlay', {
     method: 'POST',

@@ -7,6 +7,7 @@ import {
   Play,
   ScanSearch,
   Scale,
+  ShoppingBag,
   Square,
   Sparkles,
   Trophy,
@@ -27,6 +28,8 @@ interface OcrOverlayPanelProps {
   onStopAuto: () => Promise<void>;
   onScanOnce: () => Promise<string | void>;
   onTestPreview: () => Promise<void>;
+  onToggleShopOverlay: (enabled: boolean) => Promise<void>;
+  onTestShopPreview: () => Promise<void>;
   onToggleChampSelectOverlay: (enabled: boolean) => Promise<void>;
   onTestChampSelectPreview: () => Promise<void>;
   onClearOverlay: () => Promise<void>;
@@ -40,6 +43,8 @@ export function OcrOverlayPanel({
   onStopAuto,
   onScanOnce,
   onTestPreview,
+  onToggleShopOverlay,
+  onTestShopPreview,
   onToggleChampSelectOverlay,
   onTestChampSelectPreview,
   onClearOverlay,
@@ -65,6 +70,7 @@ export function OcrOverlayPanel({
   const detected = ocr?.detectedCards || [];
   const autoRunning = Boolean(ocr?.autoRunning);
   const csOverlayEnabled = ocr?.champSelectOverlayEnabled !== false;
+  const shopEnabled = ocr?.shopOverlayEnabled !== false;
 
   return (
     <div className="hextech-panel rounded-2xl p-3.5 sm:p-4 mb-5 border-[#0AC8B9]/25">
@@ -82,7 +88,7 @@ export function OcrOverlayPanel({
           <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <span className="text-sm font-semibold text-[#F0E6D2]">
-                局内 OCR 实时海克斯识别 &amp; 透明置顶悬浮窗
+                实时 OCR · 海克斯与商店推荐
               </span>
               <span
                 className={`text-[11px] px-2 py-0.5 rounded-full border ${
@@ -221,7 +227,7 @@ export function OcrOverlayPanel({
             预览选人浮窗
           </button>
 
-          {(detected.length > 0 || ocr?.champSelectOverlayVisible) && (
+          {(detected.length > 0 || ocr?.champSelectOverlayVisible || ocr?.shopOverlayVisible) && (
             <button
               type="button"
               disabled={Boolean(busyAction)}
@@ -233,6 +239,55 @@ export function OcrOverlayPanel({
             </button>
           )}
         </div>
+      </div>
+
+      <div className="mt-3 pt-3 border-t border-slate-800 flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            role="switch"
+            aria-label="商店浮窗"
+            aria-checked={shopEnabled}
+            disabled={!ocr || Boolean(busyAction)}
+            onClick={() =>
+              runAction(
+                'shop-toggle',
+                () => onToggleShopOverlay(!shopEnabled),
+                shopEnabled
+                  ? '已关闭商店浮窗，海克斯识别设置保持不变'
+                  : autoRunning
+                  ? '已开启商店浮窗，打开游戏商店即可查看推荐'
+                  : '已开启商店浮窗，启动实时 OCR 后生效'
+              )
+            }
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium border transition cursor-pointer disabled:opacity-50 ${
+              shopEnabled
+                ? 'bg-[#0AC8B9]/15 text-[#61E2D8] border-[#0AC8B9]/45 hover:bg-[#0AC8B9]/25'
+                : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-slate-200'
+            }`}
+          >
+            <ShoppingBag className="w-3.5 h-3.5" />
+            商店浮窗 · {shopEnabled ? '开' : '关'}
+          </button>
+          <button
+            type="button"
+            disabled={Boolean(busyAction)}
+            onClick={() =>
+              runAction('shop-preview', onTestShopPreview, '商店浮窗预览持续 10 秒，按 F10 可提前关闭')
+            }
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-[#080D18] text-slate-200 border border-slate-700 hover:border-[#0AC8B9]/60 hover:text-[#0AC8B9] transition cursor-pointer disabled:opacity-50"
+          >
+            {busyAction === 'shop-preview' ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Eye className="w-3.5 h-3.5" />
+            )}
+            预览商店浮窗
+          </button>
+        </div>
+        <p className="flex-1 min-w-[min(100%,18rem)] text-xs leading-relaxed text-slate-400">
+          启动实时 OCR 后，打开商店就会显示推荐三件套，无需额外按键。胜率标在鞋子图标旁，找不到图标时按鞋名列出。
+        </p>
       </div>
 
       {(feedback || ocr?.lastError) && (

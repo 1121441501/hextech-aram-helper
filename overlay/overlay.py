@@ -1,6 +1,6 @@
 """
 Non-invasive, click-through, transparent always-on-top Windows overlay
-for Hextech ARAM (ARAM: Mayhem) Augment Win Rate display.
+for Hextech ARAM (ARAM: Mayhem) augment, shop and champion win rates.
 
 Uses ONLY standard Windows window flags (WS_EX_LAYERED | WS_EX_TRANSPARENT |
 WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) and Python stdlib tkinter.
@@ -272,6 +272,64 @@ def get_primary_screen_size(root):
     return root.winfo_screenwidth(), root.winfo_screenheight()
 
 
+def _shop_layout(sw, sh, anchor, boots, px):
+    """Place the build above the shop, and rates beside visible boots or in a side list."""
+    ax = round(anchor.get("x", sw * 0.24))
+    ay = round(anchor.get("y", sh * 0.17))
+    # The shop can be moved and scaled independently of the screen resolution.
+    unit = max(sh / 1440, min(sh / 810, (anchor.get("h") or sh / 60) / 18))
+    gap = px(4)
+
+    def rect(x, y, w, h):
+        x = max(gap, min(round(x), sw - w - gap))
+        y = max(gap, min(round(y), sh - h - gap))
+        return x, y, x + w, y + h
+
+    width, height = px(652), px(70)
+    header = rect(ax + 486 * unit - width / 2, ay - 32 * unit - height, width, height)
+    occupied = [header]
+    for boot in boots:
+        b = boot.get("box")
+        if b:
+            occupied.append((b["x"], b["y"], b["x"] + b["w"], b["y"] + b["h"]))
+
+    def fits(area):
+        x1, y1, x2, y2 = area
+        return all(x2 <= l or x1 >= r or y2 <= t or y1 >= b for l, t, r, b in occupied)
+
+    badges, listed = [], []
+    for boot in boots:
+        b = boot.get("box")
+        if b:
+            x, y, w, h = b["x"], b["y"], b["w"], b["h"]
+            bw, bh = px(66 if boot.get("lowSample") else 60), px(24)
+            # Prefer outward labels in the left quick-buy column. In dense grids,
+            # never cover a neighbouring icon or assign a distant badge to a shoe.
+            left = rect(x - bw - gap, y + (h - bh) / 2, bw, bh)
+            right = rect(x + w + gap, y + (h - bh) / 2, bw, bh)
+            below = rect(x + (w - bw) / 2, y + h + gap, bw, bh)
+            above = rect(x + (w - bw) / 2, y - bh - gap, bw, bh)
+            sides = (left, right) if x < ax else (right, left)
+            spot = next(filter(fits, (*sides, below, above)), None)
+            if spot:
+                occupied.append(spot)
+                badges.append((boot, spot))
+                continue
+        listed.append(boot)
+
+    panel = None
+    if listed:
+        width, height = px(204), px(40) + px(27) * len(listed)
+        # Leave the quick-buy flyout clear even when only some icons were found.
+        x = ax - 210 * unit - width
+        y = ay + 300 * unit - height / 2
+        options = (rect(cx, cy, width, height)
+                   for cx in (x, 0, sw - width)
+                   for cy in (y, header[3] + gap, sh - height))
+        panel = next(filter(fits, options), rect(0, y, width, height))
+    return header, badges, panel, listed
+
+
 class HextechOverlay:
     def __init__(self):
         self.cmd_queue = queue.Queue()
@@ -388,7 +446,7 @@ class HextechOverlay:
                 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
             )
-            # Exclude in-game augment overlay from desktop screen capture on Win10 2004+ / Win11
+            # Exclude the game overlay from desktop capture on Win10 2004+ / Win11
             if exclude_capture and supports_exclude_from_capture():
                 user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
         except Exception as e:
@@ -501,7 +559,7 @@ class HextechOverlay:
         self._apply_click_through(reassert_topmost=False)
         self.is_visible = True
         self.not_fg_streak = 0
-        if self.current_bounds:
+        if self.active_payload:
             emit({"event": "bounds", "visible": True, "bounds": self.current_bounds})
 
     def _render_cards(self, payload):
@@ -811,6 +869,112 @@ class HextechOverlay:
         else:
             self._hide_window(clear_payload=False)
 
+    def _render_shop(self, payload):
+        build = payload.get("build") or {}
+        boots = payload.get("boots") or []
+        if not build and not boots:
+            self._hide_window(clear_payload=True)
+            return
+
+        sw, sh = get_primary_screen_size(self.root)
+        sw, sh = int(payload.get("screenW") or sw), int(payload.get("screenH") or sh)
+        self.screen_w, self.screen_h = sw, sh
+        scale = max(0.8, min(2, sw / 1920, sh / 1080))
+
+        def px(value):
+            return round(value * scale)
+
+        header, badges, panel, listed = _shop_layout(sw, sh, payload.get("shopAnchor") or {}, boots, px)
+        self.is_preview = bool(payload.get("isPreview"))
+        self.force_visible = self.is_preview or bool(payload.get("forceVisible"))
+        self.active_payload = payload
+        # The centre of this window is transparent. Do not exclude the entire
+        # shop from the next OCR scan, even when replacing an augment overlay.
+        self.current_bounds = None
+        champ = payload.get("championName") or ""
+        redraw = bool(payload.get("forceRedraw"))
+        key = ("shop", sw, sh, self.is_preview, champ, build, header, badges, panel, listed)
+        if key == self.last_render_key and not redraw:
+            if not self.is_visible and (self.force_visible or is_game_foreground(self._get_hwnd())):
+                self._show_window(reassert_topmost=True)
+            return
+        self.last_render_key = key
+
+        areas = [header, *(box for _, box in badges)]
+        if panel:
+            areas.append(panel)
+        ox = min(a[0] for a in areas) - px(2)
+        oy = min(a[1] for a in areas) - px(2)
+        self.win_w = max(a[2] for a in areas) - ox + px(2)
+        self.win_h = max(a[3] for a in areas) - oy + px(2)
+        self.root.geometry(f"{self.win_w}x{self.win_h}+{ox}+{oy}")
+        c = self.canvas
+        c.configure(width=self.win_w, height=self.win_h)
+        c.delete("all")
+
+        def background(area, border="#C8AA6E", radius=10):
+            x1, y1, x2, y2 = area
+            self._draw_rounded_rect(x1 - ox, y1 - oy, x2 - ox, y2 - oy, r=px(radius),
+                                    fill="#080F1D", outline=border, width=px(1))
+
+        def label(x, y, text, color, size, anchor="w"):
+            c.create_text(x - ox, y - oy, text=text, fill=color, anchor=anchor,
+                          font=("Microsoft YaHei UI", -px(size), "bold"))
+
+        background(header)
+        x1, y1, x2, _ = header
+        title = " · ".join(filter(None, ("预览" if self.is_preview else "", champ, "推荐三件套")))
+        label(x1 + px(16), y1 + px(18), title, "#C8AA6E", 14)
+        has_low_sample = any(b.get("lowSample") and b.get("winRate") is not None for b in boots)
+        if has_low_sample and not panel:
+            label((x1 + x2) // 2, y1 + px(18), "* 样本较少", "#94A3B8", 11, "center")
+        if build:
+            summary = f"组合胜率 {fmt_pct(build.get('winRate'), 1)}"
+            if build.get("games"):
+                summary += f"   ·   {build['games']:,} 场"
+            label(x2 - px(16), y1 + px(18), summary, "#5EEAD4", 14, "e")
+            for i, name in enumerate(build["items"]):
+                x, y = x1 + px(17 + 212 * i), y1 + px(47)
+                label(x, y, str(i + 1), "#0AC8B9", 16)
+                label(x + px(21), y, name, "#F0E6D2", min(17, 164 / max(1, len(name))))
+                if i < 2:
+                    label(x + px(190), y, "›", "#C8AA6E", 20, "center")
+        else:
+            label(x1 + px(16), y1 + px(47), "暂无三件套数据", "#94A3B8", 15)
+
+        best = max((b["winRate"] for b in boots if b.get("winRate") is not None
+                    and not b.get("lowSample")), default=None)
+
+        def rate(boot):
+            wr = boot.get("winRate")
+            if wr is None:
+                return "—", "#94A3B8"
+            if boot.get("lowSample"):
+                return fmt_pct(wr, 1) + "*", "#94A3B8"
+            return fmt_pct(wr, 1), "#34D399" if wr == best else "#F0E6D2"
+
+        for boot, box in badges:
+            text, color = rate(boot)
+            background(box, "#0AC8B9" if color == "#34D399" else "#475569", 6)
+            l, t, r, b = box
+            label((l + r) // 2, (t + b) // 2, text, color, 13, "center")
+        if panel:
+            background(panel, "#475569")
+            l, t, r, _ = panel
+            label(l + px(12), t + px(17), "鞋子胜率", "#C8AA6E", 14)
+            if has_low_sample:
+                label(r - px(12), t + px(17), "* 样本较少", "#94A3B8", 11, "e")
+            for i, boot in enumerate(listed):
+                y = t + px(45) + i * px(27)
+                text, color = rate(boot)
+                label(l + px(12), y, boot["name"], "#CBD5E1", 13)
+                label(r - px(12), y, text, color, 14, "e")
+
+        if self.force_visible or is_game_foreground(self._get_hwnd()):
+            self._show_window(reassert_topmost=redraw)
+        else:
+            self._hide_window(clear_payload=False)
+
     # --- ChampSelect Champion Tier Floating Overlay ---
     def _hide_champ_select(self, clear_payload=False):
         if clear_payload:
@@ -1097,6 +1261,8 @@ class HextechOverlay:
                     self._hide_window(clear_payload=True)
                 elif cmd == "show":
                     self._render_cards(msg)
+                elif cmd == "show_shop":
+                    self._render_shop(msg)
                 elif cmd == "keepalive":
                     if self.active_payload and (self.force_visible or is_game_foreground(self._get_hwnd())):
                         if not self.is_visible:

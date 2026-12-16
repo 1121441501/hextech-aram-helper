@@ -284,6 +284,8 @@ export interface OcrStatus {
   overlayRunning: boolean;
   champSelectOverlayEnabled?: boolean;
   champSelectOverlayVisible?: boolean;
+  shopOverlayEnabled: boolean;
+  shopOverlayVisible: boolean;
   workerReady: boolean;
   ocrLang: string;
   lastScanAt: string | null;

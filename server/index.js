@@ -346,6 +346,22 @@ app.post('/api/ocr/clear', (_req, res) => {
   res.json(status);
 });
 
+app.post('/api/ocr/shop', (req, res) => {
+  res.json(ocrService.setShopOverlayEnabled(Boolean(req.body?.enabled)));
+});
+
+app.post('/api/ocr/shop/preview', async (req, res) => {
+  try {
+    const { championId, band, durationMs } = req.body || {};
+    const result = await ocrService.showShopPreview({
+      championId, band, durationMs: Number(durationMs) || 10000,
+    });
+    res.json({ ...result, status: ocrService.getStatus() });
+  } catch (err) {
+    res.status(500).json({ error: '商店浮窗预览失败', detail: err.message });
+  }
+});
+
 app.post('/api/ocr/champ-select-overlay', (req, res) => {
   const enabled = Boolean(req.body?.enabled);
   const status = ocrService.setChampSelectOverlayEnabled(enabled);

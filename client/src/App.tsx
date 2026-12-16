@@ -18,10 +18,12 @@ import {
   scanOcrOnce,
   setChampSelectOverlay,
   setLcuDemo,
+  setShopOverlay,
   startOcrAuto,
   stopOcrAuto,
   testChampSelectOverlay,
   testOcrOverlay,
+  testShopOverlay,
   triggerRefresh,
   updateLcuConfig,
   updateOcrContext,
@@ -303,7 +305,7 @@ export default function App() {
               {bandSwitching && <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0AC8B9] ml-1" />}
             </div>
             <div className="text-[11px] text-slate-500 hidden sm:block">
-              切换分段后，英雄榜、详情、三选一及局内 OCR 悬浮窗将同步按该分段胜率计算
+              切换分段后，英雄榜、英雄详情中的海克斯、三选一及局内海克斯浮窗将同步更新
             </div>
           </div>
         </div>
@@ -366,6 +368,13 @@ export default function App() {
               }}
               onTestPreview={async () => {
                 const res = await testOcrOverlay(activeOcrChampion?.id || selectedChampionId, band);
+                setOcr(res.status);
+              }}
+              onToggleShopOverlay={async (enabled) => {
+                setOcr(await setShopOverlay(enabled));
+              }}
+              onTestShopPreview={async () => {
+                const res = await testShopOverlay(lcu?.myChampionId || selectedChampionId, band);
                 setOcr(res.status);
               }}
               onToggleChampSelectOverlay={async (enabled) => {
