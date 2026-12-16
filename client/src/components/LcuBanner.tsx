@@ -49,10 +49,13 @@ export function LcuBanner({
   const [saveMsg, setSaveMsg] = useState('');
 
   const myChamp = lcu?.myChampionId ? championsById.get(lcu.myChampionId) : null;
-  const benchChamps = (lcu?.benchChampionIds || [])
-    .map((id) => championsById.get(id))
-    .filter((c): c is ChampionSummary => Boolean(c))
-    .sort((a, b) => b.winRate - a.winRate);
+  const resolveChampions = (ids?: number[]) =>
+    (ids ?? []).map((id) => championsById.get(id)).filter((c): c is ChampionSummary => Boolean(c));
+  const personalChamps = resolveChampions(lcu?.personalChampionIds);
+  const bestPersonalRate = personalChamps.length > 1
+    ? Math.max(...personalChamps.map((champ) => champ.winRate))
+    : null;
+  const benchChamps = resolveChampions(lcu?.benchChampionIds).sort((a, b) => b.winRate - a.winRate);
 
   const bestBench = benchChamps[0] || null;
   const shouldSwapHint = Boolean(
@@ -89,6 +92,34 @@ export function LcuBanner({
       setSaving(false);
     }
   };
+
+  const renderChampion = (champ: ChampionSummary, highlight: boolean) => (
+    <button
+      key={champ.id}
+      type="button"
+      onClick={() => onSelectChampion(champ.id)}
+      className={`shrink-0 flex items-center gap-2 px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
+        champ.id === selectedChampionId
+          ? 'bg-[#C8AA6E]/20 border-[#C8AA6E]/70'
+          : highlight
+          ? 'bg-emerald-500/10 border-emerald-400/40 hover:bg-emerald-500/15'
+          : 'bg-[#090F1D]/80 border-slate-700/70 hover:border-[#C8AA6E]/45'
+      }`}
+    >
+      <img src={champ.icon} alt={champ.name} className="w-8 h-8 rounded-lg" />
+      <div className="text-left">
+        <div className="flex items-center gap-1">
+          <span className="text-xs font-semibold text-[#F0E6D2]">{champ.name}</span>
+          <span className={`text-[10px] px-1 rounded ${tierBadgeClass(champ.tier)}`}>
+            {champ.tier}
+          </span>
+        </div>
+        <div className={`text-[11px] ${winRateColorClass(champ.winRate)}`}>
+          {formatPct(champ.winRate)}
+        </div>
+      </div>
+    </button>
+  );
 
   return (
     <div className="hextech-panel rounded-2xl p-3.5 sm:p-4 mb-3.5 transition-all">
@@ -243,8 +274,7 @@ export function LcuBanner({
         </div>
       )}
 
-      {/* Live Champ Select & Bench Pool Strip */}
-      {(myChamp || benchChamps.length > 0) && (
+      {(myChamp || personalChamps.length > 0 || benchChamps.length > 0) && (
         <div className="mt-3.5 pt-3.5 border-t border-[#C8AA6E]/15 grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-center">
           {myChamp && (
             <div className="lg:col-span-4 flex items-center justify-between gap-3 bg-[#090F1D]/90 border border-[#0AC8B9]/35 rounded-xl p-2.5">
@@ -293,8 +323,17 @@ export function LcuBanner({
             </div>
           )}
 
-          {benchChamps.length > 0 && (
+          {personalChamps.length > 0 && (
             <div className={myChamp ? 'lg:col-span-8' : 'lg:col-span-12'}>
+              <div className="mb-1.5 text-xs font-medium text-[#0AC8B9]">我的可选英雄</div>
+              <div className="flex flex-wrap items-center gap-2">
+                {personalChamps.map((champ) => renderChampion(champ, champ.winRate === bestPersonalRate))}
+              </div>
+            </div>
+          )}
+
+          {benchChamps.length > 0 && (
+            <div className={myChamp && personalChamps.length === 0 ? 'lg:col-span-8' : 'lg:col-span-12'}>
               <div className="flex items-center justify-between mb-1.5 flex-wrap gap-1">
                 <span className="text-xs font-medium text-[#C8AA6E]">
                   骰子池备战席英雄（已按海克斯大乱斗胜率从高到低排序）
@@ -307,36 +346,7 @@ export function LcuBanner({
                 )}
               </div>
               <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                {benchChamps.map((champ, idx) => {
-                  const isActive = champ.id === selectedChampionId;
-                  return (
-                    <button
-                      key={champ.id}
-                      type="button"
-                      onClick={() => onSelectChampion(champ.id)}
-                      className={`shrink-0 flex items-center gap-2 px-2.5 py-1.5 rounded-xl border transition cursor-pointer ${
-                        isActive
-                          ? 'bg-[#C8AA6E]/20 border-[#C8AA6E]/70'
-                          : idx === 0
-                          ? 'bg-emerald-500/10 border-emerald-400/40 hover:bg-emerald-500/15'
-                          : 'bg-[#090F1D]/80 border-slate-700/70 hover:border-[#C8AA6E]/45'
-                      }`}
-                    >
-                      <img src={champ.icon} alt={champ.name} className="w-8 h-8 rounded-lg" />
-                      <div className="text-left">
-                        <div className="flex items-center gap-1">
-                          <span className="text-xs font-semibold text-[#F0E6D2]">{champ.name}</span>
-                          <span className={`text-[10px] px-1 rounded ${tierBadgeClass(champ.tier)}`}>
-                            {champ.tier}
-                          </span>
-                        </div>
-                        <div className={`text-[11px] ${winRateColorClass(champ.winRate)}`}>
-                          {formatPct(champ.winRate)}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
+                {benchChamps.map((champ, idx) => renderChampion(champ, idx === 0))}
               </div>
             </div>
           )}

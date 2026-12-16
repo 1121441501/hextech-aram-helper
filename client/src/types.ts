@@ -249,6 +249,7 @@ export interface LcuStatus {
   summonerName: string;
   myChampionId: number | null;
   myTeamChampionIds: number[];
+  personalChampionIds: number[];
   benchChampionIds: number[];
   inGameChampionName: string;
   lastUpdated: string;

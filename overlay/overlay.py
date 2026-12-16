@@ -851,9 +851,10 @@ class HextechOverlay:
 
     def _render_champ_select(self, payload):
         my_champ = payload.get("myChampion")
+        personal = payload.get("personalChampions") or []
         bench = payload.get("benchChampions") or []
         team = payload.get("teamChampions") or []
-        if not my_champ and not bench and not team:
+        if not my_champ and not personal and not bench and not team:
             self._hide_champ_select(clear_payload=True)
             return
 
@@ -881,6 +882,8 @@ class HextechOverlay:
         total_h = pad + header_h + px(8)
         if my_champ:
             total_h += my_card_h + px(10)
+        if personal:
+            total_h += sec_title_h + len(personal) * row_h + px(8)
         if bench_show:
             total_h += sec_title_h + len(bench_show) * row_h + px(10)
         if team_show:
@@ -906,6 +909,7 @@ class HextechOverlay:
             band_label,
             patch,
             my_champ.get("id") if my_champ else None,
+            tuple(item.get("id") for item in personal),
             tuple(b.get("id") for b in bench_show),
             tuple(t.get("id") for t in team_show),
             win_x // 16,
@@ -1001,7 +1005,7 @@ class HextechOverlay:
             y += my_card_h + px(10)
 
         # Helper to draw a compact champion tier row
-        def draw_row(item, ry, show_swap=False):
+        def draw_row(item, ry, show_swap=False, best_choice=False):
             tier = item.get("tier") or "T3"
             t_bg, t_fg = tier_colors(tier)
             wr = item.get("winRate") or 0
@@ -1010,8 +1014,9 @@ class HextechOverlay:
             better = bool(item.get("betterThanMine")) and show_swap
             diff = item.get("diff") or 0
 
-            row_bg = "#102826" if better else ("#122036" if is_me else "#0C1526")
-            row_bd = "#34D399" if better else ("#0AC8B9" if is_me else "#1E293B")
+            highlight = better or best_choice
+            row_bg = "#102826" if highlight else ("#122036" if is_me else "#0C1526")
+            row_bd = "#34D399" if highlight else ("#0AC8B9" if is_me else "#1E293B")
             self._draw_rounded_rect_on(
                 c, pad, ry + 1, panel_w - pad, ry + row_h - 2, r=px(6),
                 fill=row_bg, outline=row_bd, width=1
@@ -1030,20 +1035,29 @@ class HextechOverlay:
                 label = label[:8] + "…"
             c.create_text(tx2 + px(7), ry + row_h // 2, anchor="w", text=label, fill="#F0E6D2", font=f_name)
 
-            # Swap upgrade hint if bench champ beats current champ
-            if better:
+            if highlight:
+                hint = "胜率最高" if best_choice else f"↑换 +{diff * 100:.1f}%"
                 c.create_text(
                     panel_w - pad - px(68), ry + row_h // 2, anchor="e",
-                    text=f"↑换 +{diff * 100:.1f}%", fill="#34D399", font=f_tag
+                    text=hint, fill="#34D399", font=f_tag
                 )
 
             # Winrate
             c.create_text(
                 panel_w - pad - px(8), ry + row_h // 2, anchor="e",
-                text=fmt_pct(wr), fill=winrate_color(wr, better or tier == "OP"), font=f_wr
+                text=fmt_pct(wr), fill=winrate_color(wr, highlight or tier == "OP"), font=f_wr
             )
 
-        # Section 2: Bench champions sorted by win rate
+        if personal:
+            c.create_text(pad + px(2), y + sec_title_h // 2, anchor="w", text="我的可选英雄", fill="#0AC8B9", font=f_sec)
+            y += sec_title_h
+            best_rate = max(item["winRate"] for item in personal)
+            for item in personal:
+                draw_row(item, y, best_choice=len(personal) > 1 and item["winRate"] == best_rate)
+                y += row_h
+            y += px(8)
+
+        # Bench champions sorted by win rate
         if bench_show:
             c.create_text(pad + px(2), y + sec_title_h // 2, anchor="w", text="备选骰子池（按胜率排序）", fill="#C8AA6E", font=f_sec)
             c.create_text(panel_w - pad - px(2), y + sec_title_h // 2, anchor="e", text=f"{len(bench)} 个可用", fill="#64748B", font=f_sub)
@@ -1053,7 +1067,7 @@ class HextechOverlay:
                 y += row_h
             y += px(8)
 
-        # Section 3: Team champions
+        # Team champions
         if team_show:
             c.create_text(pad + px(2), y + sec_title_h // 2, anchor="w", text="我方阵容 T 度", fill="#94A3B8", font=f_sec)
             y += sec_title_h
@@ -1103,9 +1117,10 @@ class HextechOverlay:
             if self.active_payload and not self.force_visible:
                 in_game = is_game_foreground(self._get_hwnd())
                 if in_game:
-                    self.not_fg_streak = 0
-                    if not self.is_visible:
+                    # A quick Alt-Tab can change Z-order before the hide debounce fires.
+                    if self.not_fg_streak or not self.is_visible:
                         self._show_window(reassert_topmost=True)
+                    self.not_fg_streak = 0
                 else:
                     self.not_fg_streak += 1
                     if self.is_visible and self.not_fg_streak >= 3:

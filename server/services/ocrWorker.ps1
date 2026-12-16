@@ -107,38 +107,61 @@ if (-not $lang) {
 $ocrEngine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang)
 $script:frameCount = 0
 
+function Get-OcrRegion($req, [int]$screenW, [int]$screenH) {
+  # Keep all four possible columns. When tracking, read only the title strip.
+  $top = 0.12
+  $bottom = 0.74
+  if ($null -ne $req.titleY) {
+    $top = [math]::Max(0.0, $req.titleY - 0.05)
+    $bottom = [math]::Min(1.0, $req.titleY + 0.05)
+  } elseif ($req.centerOnly) {
+    # Clipping the vertical card borders helps WinRT separate text from frames.
+    $top = 0.26
+    $bottom = 0.60
+  }
+  return [System.Drawing.Rectangle]::new(
+    [math]::Floor($screenW * 0.04), [math]::Floor($screenH * $top),
+    [math]::Floor($screenW * 0.92), [math]::Floor($screenH * ($bottom - $top))
+  )
+}
+
 function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$offsetY, [int]$screenW, [int]$screenH) {
   $sw = [System.Diagnostics.Stopwatch]::StartNew()
   $script:frameCount++
 
-  # Keep 1080p crops native 1:1; fast-downscale 2K/4K crops to 1600px wide (~5x faster WinRT OCR)
+  # Scale by screen height so wide displays keep readable glyphs. The small
+  # tracking strip can retain native 4K detail without processing the whole frame.
   $workBmp = $bmp
-  $ownsWorkBmp = $false
-  $invScale = 1.0
-  $maxOcrWidth = 1760
-  if ($bmp.Width -gt $maxOcrWidth) {
-    $targetW = 1600
-    $downScale = [double]$targetW / [double]$bmp.Width
-    $invScale = 1.0 / $downScale
-    $newW = $targetW
-    $newH = [int][math]::Max(1, [math]::Round($bmp.Height * $downScale))
-    $scaled = New-Object System.Drawing.Bitmap($newW, $newH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
-    $sg = [System.Drawing.Graphics]::FromImage($scaled)
-    $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::Bilinear
-    $sg.DrawImage($bmp, 0, 0, $newW, $newH)
-    $sg.Dispose()
-    $workBmp = $scaled
-    $ownsWorkBmp = $true
+  $tracking = $bmp.Height -le $screenH * 0.11
+  $scale = 1.0
+  if ($screenH -lt 1024 -or ($screenH -gt 1440 -and -not $tracking)) {
+    $scale = [math]::Min(2.0, 1200.0 / $screenH)
   }
+  $maxWidth = if ($tracking) { 4096.0 } else { 3400.0 }
+  $scale = [math]::Min($scale, $maxWidth / $bmp.Width)
 
   # Use uncompressed BMP instead of PNG to avoid expensive zlib compression on every frame
   $ms = New-Object System.IO.MemoryStream
   try {
+    if ($scale -ne 1.0) {
+      $newW = [int][math]::Max(1, [math]::Round($bmp.Width * $scale))
+      $newH = [int][math]::Max(1, [math]::Round($bmp.Height * $scale))
+      $workBmp = [System.Drawing.Bitmap]::new($newW, $newH, [System.Drawing.Imaging.PixelFormat]::Format24bppRgb)
+      $sg = [System.Drawing.Graphics]::FromImage($workBmp)
+      try {
+        $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+        $sg.DrawImage($bmp, 0, 0, $newW, $newH)
+      } finally {
+        $sg.Dispose()
+      }
+    }
+    $invScaleX = $bmp.Width / $workBmp.Width
+    $invScaleY = $bmp.Height / $workBmp.Height
     $workBmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
     $bytes = $ms.ToArray()
   } finally {
     $ms.Dispose()
-    if ($ownsWorkBmp) { $workBmp.Dispose() }
+    if ($workBmp -ne $bmp) { $workBmp.Dispose() }
   }
 
   $ras = $null
@@ -166,10 +189,10 @@ function Invoke-OcrOnBitmap([System.Drawing.Bitmap]$bmp, [int]$offsetX, [int]$of
         $r = $w.BoundingRect
         [void]$wordsList.Add(@{
           t = $w.Text
-          x = [int]([math]::Round($r.X * $invScale) + $offsetX)
-          y = [int]([math]::Round($r.Y * $invScale) + $offsetY)
-          w = [int][math]::Round($r.Width * $invScale)
-          h = [int][math]::Round($r.Height * $invScale)
+          x = [int]([math]::Round($r.X * $invScaleX) + $offsetX)
+          y = [int]([math]::Round($r.Y * $invScaleY) + $offsetY)
+          w = [int][math]::Round($r.Width * $invScaleX)
+          h = [int][math]::Round($r.Height * $invScaleY)
         })
       }
     }
@@ -210,7 +233,8 @@ while ($true) {
     if ($req.cmd -eq 'quit') { break }
 
     if ($req.cmd -eq 'scan') {
-      if ($req.onlyInGame -eq $true -and -not [DpiHelper]::IsLeagueGameForeground()) {
+      $inGame = [DpiHelper]::IsLeagueGameForeground()
+      if ($req.onlyInGame -eq $true -and -not $inGame) {
         $skipOut = @{
           ok = $true
           skipped = $true
@@ -227,18 +251,17 @@ while ($true) {
       $screenW = $bounds.Width
       $screenH = $bounds.Height
 
-      # Crop wide central band to cover both 3-card normal rounds and 4-card Jhin encounter (x: 4%..96%, y: 12%..74%)
-      $cropX = [int]([math]::Floor($screenW * 0.04))
-      $cropY = [int]([math]::Floor($screenH * 0.12))
-      $cropW = [int]([math]::Floor($screenW * 0.92))
-      $cropH = [int]([math]::Floor($screenH * 0.62))
-
-      $bmp = New-Object System.Drawing.Bitmap($cropW, $cropH)
+      $region = Get-OcrRegion $req $screenW $screenH
+      $bmp = [System.Drawing.Bitmap]::new($region.Width, $region.Height)
       try {
         $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.CopyFromScreen($bounds.X + $cropX, $bounds.Y + $cropY, 0, 0, (New-Object System.Drawing.Size($cropW, $cropH)))
-        $g.Dispose()
-        $out = Invoke-OcrOnBitmap $bmp ($bounds.X + $cropX) ($bounds.Y + $cropY) $screenW $screenH
+        try {
+          $g.CopyFromScreen($bounds.X + $region.X, $bounds.Y + $region.Y, 0, 0, $region.Size)
+        } finally {
+          $g.Dispose()
+        }
+        $out = Invoke-OcrOnBitmap $bmp $region.X $region.Y $screenW $screenH
+        $out.inGame = $inGame
       } finally {
         $bmp.Dispose()
       }
@@ -247,11 +270,17 @@ while ($true) {
       [Console]::Out.Flush()
     }
     elseif ($req.cmd -eq 'scan_file' -and $req.path) {
-      $bmp = [System.Drawing.Bitmap]::FromFile($req.path)
+      $image = [System.Drawing.Bitmap]::FromFile($req.path)
       try {
-        $out = Invoke-OcrOnBitmap $bmp 0 0 $bmp.Width $bmp.Height
+        $region = Get-OcrRegion $req $image.Width $image.Height
+        $bmp = $image.Clone($region, $image.PixelFormat)
+        try {
+          $out = Invoke-OcrOnBitmap $bmp $region.X $region.Y $image.Width $image.Height
+        } finally {
+          $bmp.Dispose()
+        }
       } finally {
-        $bmp.Dispose()
+        $image.Dispose()
       }
       [Console]::Out.WriteLine(($out | ConvertTo-Json -Depth 5 -Compress))
       [Console]::Out.Flush()

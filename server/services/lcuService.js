@@ -12,7 +12,7 @@ const localHttpsAgent = new https.Agent({
   rejectUnauthorized: false,
 });
 
-function lcuRequest({ port, password, endpoint }) {
+function lcuRequest({ port, password, endpoint, timeout = 2000 }) {
   return new Promise((resolve, reject) => {
     const auth = Buffer.from(`riot:${password}`).toString('base64');
     const req = https.request(
@@ -26,7 +26,7 @@ function lcuRequest({ port, password, endpoint }) {
           Authorization: `Basic ${auth}`,
           Accept: 'application/json',
         },
-        timeout: 2000,
+        timeout,
       },
       (res) => {
         let body = '';
@@ -52,6 +52,22 @@ function lcuRequest({ port, password, endpoint }) {
     });
     req.end();
   });
+}
+
+async function getPersonalChampionIds(credentials, session, myChampionId) {
+  // Personal ARAM cards are separate from the shared bench. Some clients
+  // keep returning the last hand after the player has made a selection.
+  const hasCards = session?.allowSubsetChampionPicks ?? session?.benchEnabled;
+  if (!hasCards || myChampionId || session.timer?.phase === 'FINALIZATION') return [];
+
+  const ids = await lcuRequest({
+    ...credentials,
+    endpoint: '/lol-lobby-team-builder/champ-select/v1/subset-champion-list',
+    timeout: 500,
+  }).catch(() => []);
+  if (!Array.isArray(ids)) return [];
+  const cards = [...new Set(ids.filter((id) => Number.isInteger(id) && id > 0))];
+  return cards.length <= 3 ? cards : [];
 }
 
 function liveClientRequest(endpoint) {
@@ -256,6 +272,7 @@ class LcuService {
       phaseLabel: '未检测到运行中的 LOL 客户端',
       summonerName: '',
       myChampionId: null,
+      personalChampionIds: [],
       myTeamChampionIds: [],
       benchChampionIds: [],
       inGameChampionName: '',
@@ -343,11 +360,13 @@ class LcuService {
           phase: 'None',
           phaseLabel: '纯查表模式（已关闭客户端连接）',
           myChampionId: null,
+          personalChampionIds: [],
           myTeamChampionIds: [],
           benchChampionIds: [],
           inGameChampionName: '',
           lastUpdated: new Date().toISOString(),
         };
+        this._notifyStateChange();
       }
     }
     await this._saveConfig();
@@ -361,13 +380,21 @@ class LcuService {
 
   startPolling(intervalMs = 2500) {
     if (this.pollTimer) return;
-    this.pollOnce();
-    this.pollTimer = setInterval(() => this.pollOnce(), intervalMs);
+    const poll = async () => {
+      const timer = this.pollTimer;
+      await this.pollOnce();
+      if (this.pollTimer !== timer) return;
+      // The initial card choice is short. React promptly as the lobby opens.
+      const { phase, myChampionId } = this.state;
+      const choosing = phase === 'ReadyCheck' || (phase === 'ChampSelect' && !myChampionId);
+      this.pollTimer = setTimeout(poll, choosing ? Math.min(500, intervalMs) : intervalMs);
+    };
+    this.pollTimer = setTimeout(poll, 0);
   }
 
   stopPolling() {
     if (this.pollTimer) {
-      clearInterval(this.pollTimer);
+      clearTimeout(this.pollTimer);
       this.pollTimer = null;
     }
   }
@@ -401,7 +428,7 @@ class LcuService {
       return picked;
     };
 
-    const chosen = pickRandom(11);
+    const chosen = pickRandom(14);
     const myChampionId = chosen[0] ?? 103;
     const myTeamChampionIds = chosen.slice(0, 5);
     const benchChampionIds = chosen.slice(5, 11);
@@ -415,6 +442,7 @@ class LcuService {
       phaseLabel: '演示模式 · 选人阶段（含骰子池）',
       summonerName: '海克斯体验官',
       myChampionId,
+      personalChampionIds: chosen.slice(11, 14),
       myTeamChampionIds,
       benchChampionIds,
       inGameChampionName: '',
@@ -589,6 +617,7 @@ class LcuService {
         enabled: false,
         phase: 'None',
         phaseLabel: '纯查表模式（已关闭客户端连接）',
+        personalChampionIds: [],
         lastUpdated: new Date().toISOString(),
       };
       return;
@@ -614,6 +643,9 @@ class LcuService {
             phase: 'InProgress',
             phaseLabel: '对局进行中（实时接口）',
             myChampionId: detectedId,
+            personalChampionIds: [],
+            myTeamChampionIds: [],
+            benchChampionIds: [],
             inGameChampionName: liveInGame.champName,
             lastUpdated: new Date().toISOString(),
           };
@@ -629,6 +661,7 @@ class LcuService {
           phase: 'None',
           phaseLabel: '未检测到运行中的 LOL 客户端',
           myChampionId: null,
+          personalChampionIds: [],
           myTeamChampionIds: [],
           benchChampionIds: [],
           inGameChampionName: '',
@@ -661,6 +694,7 @@ class LcuService {
       }
 
       let myChampionId = null;
+      let personalChampionIds = [];
       let myTeamChampionIds = [];
       let benchChampionIds = [];
       let inGameChampionName = '';
@@ -683,6 +717,7 @@ class LcuService {
           benchChampionIds = (session?.benchChampions || [])
             .map((b) => b.championId)
             .filter((id) => typeof id === 'number' && id > 0);
+          personalChampionIds = await getPersonalChampionIds(this.credentials, session, myChampionId);
         } catch {
           // momentary transition
         }
@@ -697,6 +732,7 @@ class LcuService {
         }
       }
 
+      if (!this.config.enabled || this.demoState) return;
       this.state = {
         connected: true,
         demoMode: false,
@@ -707,6 +743,7 @@ class LcuService {
         phaseLabel: PHASE_LABELS[phase] || phase,
         summonerName,
         myChampionId,
+        personalChampionIds,
         myTeamChampionIds,
         benchChampionIds,
         inGameChampionName,
@@ -723,6 +760,7 @@ class LcuService {
         phase: 'None',
         phaseLabel: '未检测到运行中的 LOL 客户端',
         myChampionId: null,
+        personalChampionIds: [],
         myTeamChampionIds: [],
         benchChampionIds: [],
         inGameChampionName: '',

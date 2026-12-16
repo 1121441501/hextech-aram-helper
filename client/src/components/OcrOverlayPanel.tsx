@@ -195,7 +195,7 @@ export function OcrOverlayPanel({
                 ? 'bg-[#C8AA6E]/15 text-[#F0E6D2] border-[#C8AA6E]/50 hover:bg-[#C8AA6E]/25'
                 : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-slate-200'
             }`}
-            title="进入大乱斗选人阶段时，自动在客户端旁悬浮显示当前英雄、备选骰子池与队友的 T 度和胜率"
+            title="进入大乱斗选人阶段时，自动在客户端旁显示当前英雄、我的可选英雄、备战席与队友的 T 度和胜率"
           >
             <Trophy className={`w-3.5 h-3.5 ${csOverlayEnabled ? 'text-[#F5C518]' : ''}`} />
             选人T度浮窗：{csOverlayEnabled ? '开' : '关'}
